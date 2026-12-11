@@ -320,3 +320,62 @@ bash /root/wireproxy.sh check          # 验证 OpenAI HTTPS 通
 | 2026-12-10 | Desktop 模型列表可能过旧 | 服务端 codex CLI 0.170.0 落后 | 两套安装升级至 0.175.0 + 重启 app-server |
 | （预案） | wireproxy 主链路故障（家宽/WG/passwall 任一环） | 见第 10 节 | 按 10.3 切 ProxyBridge，同端口 7890，magpie 零改动 |
 | 2026-12-11 | magpie 0.1.5874 → 0.1.6181 升级 | 官方每日发版，旧版落后 250+ 小版本 | 官方脚本升级；同步 /usr/local/bin 后 restart，配置自动保留 |
+| 2026-12-11 | SSH 5822 拒绝连接约 20 分钟（13:27–13:48） | 疑似 sshd 重启/临时防护策略；期间 22 端口能建连但立即断开，主机 ping 正常 | 自行恢复；期间 magpie/gateway 不受影响（变更均已落盘） |
+
+---
+
+## 12. 升级实操记录（2026-12-11 magpie 0.1.6181）
+
+> 完整过程存档，供下次升级参照。命令模板见第 6 节。
+
+### 12.1 时间线
+
+| 时间 (UTC) | 动作 |
+|---|---|
+| 05:42 | 最后一次用户会话请求完成（codex/gpt-6-luna, 200）|
+| 05:49 | 升级前检查：无进行中请求（最后一条 371s 前、status 200、已结束）；确认活跃 TCP 连接仅 codex 空闲长连接；备份旧二进制（97M）|
+| 05:49 | 运行官方脚本 `curl -fsSL https://usemagpie.ai/install.sh \| sh -s -- --proxy http://127.0.0.1:7890` |
+| 05:52 | 发现版本仍显示 0.1.5874 → 排查发现新二进制装到了 `/root/.local/bin/magpie`（0.1.6181），`/usr/local/bin/magpie` 旧版未动 |
+| 05:53 | `install -m 755` 同步新版到 `/usr/local/bin/magpie`（原位替换，`magpie-ctl.sh` 路径不变）|
+| 05:53 | `magpie-ctl.sh restart`（新进程 PID 1054483，自动携带代理变量）|
+| 05:54–06:00 | 全面验证：代理变量 3 项在位、gateway 3425 监听、模型列表 11 个（GLM 3 + GPT 8）、TUI 正常渲染（新版改为 provider 视图）|
+| 06:01–06:03 | 双模型实测：GLM 与 GPT 均返回 200 且回复正确（详见 12.3）|
+
+### 12.2 遇到的坑
+
+1. **官方安装脚本的新安装位置**：现在是 `/root/.local/bin/magpie`，不再写 `/usr/local/bin`。脚本输出提示 `add /root/.local/bin to your PATH`，但 PATH 里旧位置优先时 `magpie --version` 会看不出升级。处理：升级后必须同步到 `/usr/local/bin`（第 6 节模板已包含）。
+2. **GUI 依赖提示可忽略**：脚本检测到无 GTK3/WebKitGTK 时自动改装 CLI 版（服务器场景正确行为），提示的 `apt install libwebkit2gtk-4.1-0` 仅桌面版需要。
+3. **配置无迁移问题**：`/root/.config/magpie/`（38 个文件）跨版本自动兼容，providers/配额/路由历史全部保留。
+
+### 12.3 升级后验证结果（双模型实测）
+
+```text
+GLM  glm-5.3-flash  /v1/messages          → 200, 回复 "2"（问 1+1）, 0.8–2.6s
+GPT  gpt-6-luna     /v1/chat/completions  → 200, 回复 "正常", 2.5s
+```
+
+实测命令（可直接复用）：
+
+```bash
+# GLM（Anthropic 协议，max_tokens 给足，推理模型的预算会被 thinking 消耗）
+curl -s -m 90 http://127.0.0.1:3425/v1/messages \
+  -H "Content-Type: application/json" -H "x-api-key: magpie" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{"model":"zcode-glm/glm-5.3-flash","max_tokens":2000,
+       "messages":[{"role":"user","content":"1+1等于几？直接给答案"}]}'
+
+# GPT（OpenAI 协议）
+curl -s -m 90 http://127.0.0.1:3425/v1/chat/completions \
+  -H "Content-Type: application/json" -H "Authorization: Bearer magpie" \
+  -d '{"model":"codex/gpt-6-luna","max_tokens":50,
+       "messages":[{"role":"user","content":"回复两个字：正常"}]}'
+```
+
+注意：glm-5.3-flash 是推理模型，`max_tokens` 过小（如 50）时输出为空——预算全被内部 thinking 消耗，属正常行为，给足限额即可。
+
+### 12.4 SSH 中断插曲（升级期间）
+
+- 13:27（本地时间）起 SSH 5822 拒绝连接约 20 分钟；现象：主机 ping 正常、DNS 正常、22 端口可建 TCP 但立即被关（`Connection closed by ... port 22`）、IP 直连 5822 同样拒绝。
+- 判断为 sshd 重启中或防护策略临时触发（当日频繁 SSH 连接），非机器宕机；13:48 自行恢复。
+- 影响评估：升级操作尚未开始，所有历史变更（tmux/脚本/文档/备份）均已落盘，magpie 服务全程未受影响。
+- 排查命令记录：`nc -z -G 5 hz.fejxc.top 5822`（端口探测）、`ssh -p 22`（对比测试）、`ping`（区分主机与端口问题）。
