@@ -52,6 +52,7 @@ CTL=/remote-home/cgrr_train/master_thesis/scripts/magpie-ctl.sh
 
 # 在 Mac 上远程执行：
 ssh -p 5822 root@hz.fejxc.top "$CTL status"     # 看状态
+ssh -p 5822 root@hz.fejxc.top "$CTL stat"       # 今日路由汇总（模型/状态/次数/token/成功率）
 ssh -p 5822 root@hz.fejxc.top "$CTL peek"       # 远程看 TUI 屏幕（不进入）
 ssh -p 5822 root@hz.fejxc.top "$CTL restart"    # 重启
 ssh -p 5822 root@hz.fejxc.top "$CTL stop"       # 停止
@@ -79,6 +80,31 @@ CMD="exec /usr/local/bin/magpie tui"
 - 会话存在但进程退出时自动 respawn
 - stop 按 pane_pid 精确 TERM → KILL，不做模糊批量杀
 - peek 用 `capture-pane` 抓屏幕，目标必须写全 `=magpie:0.0`（tmux 3.0a 语法）
+
+---
+
+### 3.1 stat 子命令：今日路由汇总
+
+```bash
+ssh -p 5822 root@hz.fejxc.top 'magpie-ctl=/remote-home/cgrr_train/master_thesis/scripts/magpie-ctl.sh; "$magpie-ctl" stat'
+```
+
+输出示例（今日路由：模型/状态/次数/输入 token/均耗时/成功率/最后请求）：
+
+```text
+[stat] 2026-12-11.jsonl  共 874 条  (00:00:30 ~ 07:32:40 UTC)  
+
+模型                                状态     次数       输入tok      均耗时
+--------------------------------------------------------------------------
+codex/gpt-6-luna                  200      845   367,297,106   24,291ms
+zcode-glm/glm-5.3-flash           200       20     1,169,477    5,369ms
+codex/gpt-6-luna                  499        2             0    8,047ms  (客户端取消)
+--------------------------------------------------------------------------
+成功率: 872/874 = 99%
+最后请求: zcode-glm/glm-5.3-flash status 200，最后一条 6s 前
+```
+
+变体：`stat 499` 只看某状态码（标注"客户端取消""异常"）；`stat "" 2026-12-10` 查历史日期（自动回退读 .jsonl.gz）。状态码含义：200 成功；499 客户端主动取消（打断，非故障）；4xx 参数/请求错误；5xx 上游异常（GPT 系多与代理/网络相关）。
 
 ---
 
@@ -206,7 +232,10 @@ kill -TERM <pid>
 4. 都正常则重启 Desktop（客户端侧列表缓存）。
 
 ### 症状 C：怀疑某次会话用的什么模型 / 是否成功
-```bash
+
+首选：`magpie-ctl.sh stat`（今日汇总）或 `magpie-ctl.sh stat 499`（过滤状态码，见 3.1 节）。
+
+需要逐条明细时：
 # 路由日志（按时间过滤，看 status 和 model）
 python3 -c "
 import json
