@@ -31,7 +31,7 @@ magpie tui (tmux 持久化)  ──►  gateway http://127.0.0.1:3425
 
 | 路径 | 说明 |
 |---|---|
-| `/usr/local/bin/magpie` | magpie 主程序（v0.1.5874） |
+| `/usr/local/bin/magpie` | magpie 主程序（v0.1.6181，2026-12-11 升级；官方安装器新位置 `/root/.local/bin/magpie`，升级后需同步到 /usr/local/bin 保持脚本路径不变） |
 | `/remote-home/cgrr_train/master_thesis/scripts/magpie-ctl.sh` | **管理脚本（start/stop/restart/status/peek/attach）** |
 | `/root/.config/magpie/` | magpie 配置目录（providers.json、quotas.json、routing/ 路由日志、usage.jsonl 用量） |
 | `/root/.codex/config.toml` | codex CLI/Desktop 主配置（magpie 注入行带 `# magpie:` 注释） |
@@ -138,7 +138,28 @@ magpie ls                               # 查看所有 agent 状态
 
 ---
 
-## 6. codex CLI 版本管理
+## 6. magpie 自身升级
+
+官方持续发版（几乎每日），检查最新版：https://github.com/yetone/magpie-releases/releases
+
+```bash
+# 升级（走代理下载）
+export HTTPS_PROXY=http://127.0.0.1:7890 HTTP_PROXY=http://127.0.0.1:7890
+curl -fsSL https://usemagpie.ai/install.sh | sh -s -- --proxy http://127.0.0.1:7890
+
+# 装完在 /root/.local/bin/magpie，需同步到 /usr/local/bin（magpie-ctl.sh 用这个路径）
+install -m 755 /root/.local/bin/magpie /usr/local/bin/magpie.new && mv /usr/local/bin/magpie.new /usr/local/bin/magpie
+
+# 重启并验证（配置自动保留）
+magpie-ctl.sh restart && magpie-ctl.sh status
+curl -s -H "Authorization: Bearer magpie" http://127.0.0.1:3425/v1/models | grep -o glm-5.3-flash | head -1
+```
+
+注意：升级中断开 gateway 会断掉活跃客户端连接，选无任务时段操作；旧版本备份在 `tmp/magpie-backup-0.1.5874`。
+
+---
+
+## 7. codex CLI 版本管理
 
 - 当前版本：**0.175.0**（npm latest，2026-12-10 从 0.170.0 升级）
 - Desktop 的模型选择器依赖 CLI 的模型目录机制，版本过旧可能导致第三方模型显示异常。
@@ -172,7 +193,7 @@ kill -TERM <pid>
 
 ---
 
-## 7. 排查手册（按症状）
+## 8. 排查手册（按症状）
 
 ### 症状 A：GPT 模型全部报错，GLM 正常
 → magpie 缺代理变量。检查：`tr '\0' '\n' < /proc/<magpie_pid>/environ | grep -i proxy`
@@ -214,20 +235,20 @@ magpie-ctl.sh start
 
 ---
 
-## 8. 服务器重启后的恢复清单
+## 9. 服务器重启后的恢复清单
 
 1. `magpie-ctl.sh start`（magpie 不会自启）
-2. 确认出海链路在位：`bash /root/wireproxy.sh status`（7890 监听 + 握手新鲜）；若家里链路不可用且急需，按第 9 节切 ProxyBridge
+2. 确认出海链路在位：`bash /root/wireproxy.sh status`（7890 监听 + 握手新鲜）；若家里链路不可用且急需，按第 10 节切 ProxyBridge
 3. `magpie-ctl.sh peek` 确认 TUI 渲染正常、gateway 行出现
 4. Codex Desktop 重连（通常自动；不行则重启 Desktop）
 
 ---
 
-## 9. 备用链路：ProxyBridge 应急切换
+## 10. 备用链路：ProxyBridge 应急切换
 
 > 主链路详见 `docs/wireproxy-方案整理.md`；ProxyBridge 项目见 `~/ProxyBridge-handoff/ProxyBridge/`（GitHub: fejxc/ProxyBridge）。
 
-### 9.1 两条链路的关系
+### 10.1 两条链路的关系
 
 | 链路 | 路径 | 服务器侧端口 | 状态 |
 |---|---|---|---|
@@ -236,7 +257,7 @@ magpie-ctl.sh start
 
 **关键设计：两条链路共用 7890 端口语义。** magpie 的代理环境变量 `HTTPS_PROXY=http://127.0.0.1:7890` 在切换时**完全不用改**——7890 背后是谁（wireproxy 还是 ProxyBridge）对 magpie 和所有下游工具透明。
 
-### 9.2 何时切换
+### 10.2 何时切换
 
 触发条件（先确认是家里链路问题，不是 magpie 自身问题）：
 
@@ -248,7 +269,7 @@ tail -20 /root/.config/wireproxy/watchdog.log   # 反复 stale handshake restart
 
 家里三个环节任一故障且短时间无法恢复（家宽断网/DDNS 失效、WG 服务端掉线、passwall 节点全灭），而 Mac 本地代理正常 → 切换。
 
-### 9.3 切换步骤（主 → 备）
+### 10.3 切换步骤（主 → 备）
 
 ```bash
 # ① 服务器：停 wireproxy（只杀自己管理的进程）；同时停看门狗避免它每 5s 抢端口刷日志
@@ -265,7 +286,7 @@ curl -s -x http://127.0.0.1:7890 https://api.ip.sb/geoip    # 出口应为 Mac �
 # ④ magpie 无需任何操作；若 GPT 仍失败，等 1-2 分钟或 magpie-ctl.sh restart
 ```
 
-### 9.4 切回步骤（备 → 主）
+### 10.4 切回步骤（备 → 主）
 
 ```bash
 # ① Mac：ProxyBridge 断开连接（释放服务器 7890）
@@ -275,21 +296,21 @@ bash /root/wireproxy.sh check          # 验证 OpenAI HTTPS 通
 # ③ magpie 无需任何操作
 ```
 
-### 9.5 共存与安全边界（已核实脚本逻辑）
+### 10.5 共存与安全边界（已核实脚本逻辑）
 
 - **看门狗不会抢端口**：`wireproxy.sh start` 有端口预检，7890 被占用时拒绝启动并保留现有服务（`Port %d is occupied; existing service was left untouched`）。不停看门狗也不会杀死 ProxyBridge，只是 watchdog.log 每 5s 留一条失败记录——所以推荐切换时顺手停掉看门狗。
 - **`.bashrc` 自启块同样幂等**：`status` 判活 + 端口预检双重保护，登录不会覆盖 ProxyBridge。
 - **必须用 HTTP 兼容入口模式**（自动模式默认，远端 7890）。若 ProxyBridge 只以「动态 SOCKS5」模式连接，远端端口是 `17890` 而非 `7890`，此时 magpie 的代理变量需临时改成对应端口（或改用 `socks5://`），否则 GPT 依旧不通。
 - **GLM 不受任何切换影响**：`NO_PROXY=127.0.0.1,localhost` 保证 magpie→gateway 直连，bigmodel.cn 本来就走国内直连，不经 7890。
 
-### 9.6 ProxyBridge 的其他价值（与 magpie 无关也成立）
+### 10.6 ProxyBridge 的其他价值（与 magpie 无关也成立）
 
 - **新服务器即插即用**：只要求能 SSH，无需家里 WG 预留 peer、无容器 UDP 出站限制——实验室新机器、临时云主机直接可用。
 - **独立开源产品**：GitHub 发布 + CI + Homebrew tap，面向「代理在 Mac、开发在 Linux 服务器」的通用场景。
 
 ---
 
-## 10. 已解决的故障记录
+## 11. 已解决的故障记录
 
 | 日期 | 问题 | 根因 | 修复 |
 |---|---|---|---|
@@ -297,4 +318,5 @@ bash /root/wireproxy.sh check          # 验证 OpenAI HTTPS 通
 | 2026-12-10 | GLM 在 Desktop 模型列表"消失" | Desktop 模型选择器 07:22 回写 config.toml 把 model 改回 gpt-6-luna；GLM 实际一直可用 | 恢复默认值；升级 CLI 0.175.0 后列表正常显示 |
 | 2026-12-10 | GPT 系模型全部失败 | tmux 迁移时丢失代理环境变量，chatgpt.com 不可达 | magpie-ctl.sh 固化代理变量并重启 |
 | 2026-12-10 | Desktop 模型列表可能过旧 | 服务端 codex CLI 0.170.0 落后 | 两套安装升级至 0.175.0 + 重启 app-server |
-| （预案） | wireproxy 主链路故障（家宽/WG/passwall 任一环） | 见第 9 节 | 按 9.3 切 ProxyBridge，同端口 7890，magpie 零改动 |
+| （预案） | wireproxy 主链路故障（家宽/WG/passwall 任一环） | 见第 10 节 | 按 10.3 切 ProxyBridge，同端口 7890，magpie 零改动 |
+| 2026-12-11 | magpie 0.1.5874 → 0.1.6181 升级 | 官方每日发版，旧版落后 250+ 小版本 | 官方脚本升级；同步 /usr/local/bin 后 restart，配置自动保留 |
