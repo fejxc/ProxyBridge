@@ -713,6 +713,12 @@ final class AppViewModelTests: XCTestCase {
             "未保存": "Unsaved",
             "出于安全考虑，仅支持本机回环地址": "Loopback addresses only for security",
             "内容与日志同规则脱敏；可在附加到 issue 前打开检查。": "Redacted with the same rules as logs; you can review it before attaching to an issue.",
+            "动态 SOCKS5": "Dynamic SOCKS5",
+            "当前首选": "Active choice",
+            "连接与自愈": "Connection & self-healing",
+            "已清空视图（磁盘日志保留）": "View cleared (disk log kept)",
+            "已应用": "Applied",
+            "连接后监听在 Linux 本机 · 仅 127.0.0.1": "Will listen on Linux host · 127.0.0.1 only",
         ]
         for (zh, en) in expected {
             XCTAssertEqual(L10n.t(zh), en)

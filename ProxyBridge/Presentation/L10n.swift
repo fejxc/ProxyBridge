@@ -536,5 +536,13 @@ enum L10n {
         "上游代理用户名过长（最多 128 字符）": "Upstream proxy username is too long (max 128 characters)",
         "上游代理用户名不能包含冒号": "Upstream proxy username cannot contain a colon",
         "上游代理用户名不能包含空白或控制字符": "Upstream proxy username cannot contain spaces or control characters",
+
+        // MARK: P2 UI 精修
+        "动态 SOCKS5": "Dynamic SOCKS5",
+        "当前首选": "Active choice",
+        "连接与自愈": "Connection & self-healing",
+        "已清空视图（磁盘日志保留）": "View cleared (disk log kept)",
+        "已应用": "Applied",
+        "连接后监听在 Linux 本机 · 仅 127.0.0.1": "Will listen on Linux host · 127.0.0.1 only",
     ]
 }

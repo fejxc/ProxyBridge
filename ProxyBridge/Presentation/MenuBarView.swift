@@ -362,7 +362,7 @@ struct MenuBarView: View {
                     .foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
 
-                TrafficPathView()
+                TrafficPathView(embedded: true)
             }
         }
     }

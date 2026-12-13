@@ -109,14 +109,18 @@ struct GeneralSettingsView: View {
                         .labelsHidden()
                         .frame(minWidth: 140)
                     }
+                    Divider()
+                    HStack(spacing: 10) {
+                        Button(L10n.t("授权通知")) { model.requestNotificationPermission() }
+                        Button(L10n.t("刷新系统授权状态")) { model.refreshSystemStatus() }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 4)
                 }
                 .padding(.vertical, 4)
             }
 
-            HStack {
-                Button(L10n.t("授权通知")) { model.requestNotificationPermission() }
-                Button(L10n.t("刷新系统授权状态")) { model.refreshSystemStatus() }
-            }
             InfoBlock(text: "自动重连由各服务器配置控制。网络故障按 1、2、4 秒逐步退避，最多等待 60 秒；网络路径恢复（Wi-Fi 重连等）会立即重建允许自动重连的连接，不再等 SSH 存活超时。认证或指纹错误不会自动重试。手动断开会停止恢复，睡眠后仅恢复此前允许自动重连的连接。")
 
             GroupBox(L10n.t("关于")) {

@@ -12,6 +12,8 @@ struct LogsView: View {
     @State private var searchText = ""
     /// 展开查看完整内容 / 修复建议的行（会话级视图状态，不持久化）。
     @State private var expandedIDs: Set<UUID> = []
+    @State private var clearedNotice = false
+    @State private var clearedResetTask: Task<Void, Never>?
 
     enum TimeScope: String, CaseIterable, Identifiable {
         case all, lastHour, last24Hours
@@ -104,6 +106,8 @@ struct LogsView: View {
             HStack(spacing: 10) {
                 if let feedback = model.copyFeedbackMessage {
                     CopyFeedbackPill(text: feedback)
+                } else if clearedNotice {
+                    CopyFeedbackPill(text: "已清空视图（磁盘日志保留）")
                 }
                 Spacer(minLength: 0)
 
@@ -133,9 +137,17 @@ struct LogsView: View {
 
                 Button(role: .destructive) {
                     model.logStore.removeAll()
+                    clearedResetTask?.cancel()
+                    clearedNotice = true
+                    clearedResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 2_200_000_000)
+                        guard !Task.isCancelled else { return }
+                        clearedNotice = false
+                    }
                 } label: {
                     Label(L10n.t("清空"), systemImage: "trash")
                 }
+                .disabled(model.logStore.entries.isEmpty)
             }
 
             SectionCard(title: filtered.isEmpty
@@ -155,6 +167,7 @@ struct LogsView: View {
 
             InfoBlock(text: "日志入库前已过滤 ANSI 控制字符并遮挡密钥路径与凭据；复制时默认同时遮挡内网 IP 与 用户@主机。SSH stderr 不会被当作富文本解释执行。")
         }
+        .onDisappear { clearedResetTask?.cancel() }
     }
 
     /// 空态引导：说明可能是真的没有活动，也可能只是筛得太窄，各给一条出路。
@@ -172,8 +185,8 @@ struct LogsView: View {
                     .foregroundStyle(Palette.muted.opacity(0.8))
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
     }
@@ -200,9 +213,14 @@ struct LogsView: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(L10n.t(entry.level.displayName))
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(levelColor(entry.level))
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(levelColor(entry.level))
+                    .frame(width: 6, height: 6)
+                Text(L10n.t(entry.level.displayName))
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(levelColor(entry.level))
+            }
             if collapsible {
                 Button {
                     if expanded { expandedIDs.remove(entry.id) } else { expandedIDs.insert(entry.id) }
@@ -210,13 +228,14 @@ struct LogsView: View {
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(Palette.muted)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(expanded ? L10n.t("收起详情") : L10n.t("查看详情与修复建议"))
             }
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 4)
         .padding(.vertical, 10)
         .overlay(alignment: .bottom) {
             Rectangle()

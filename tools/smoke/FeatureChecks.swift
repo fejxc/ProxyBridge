@@ -146,7 +146,9 @@ extension SmokeMain {
         let enNew = ["自动修复": "Auto-repair", "三步连上第一台服务器": "Connect your first server in three steps",
                      "SSH 主机": "SSH host", "确定删除服务器「": "Delete server “", "概览": "Overview",
                      "跟随系统": "System", "已保存": "Saved", "还原修改": "Revert changes", "已复制": "Copied",
-                     "未保存": "Unsaved", "出于安全考虑，仅支持本机回环地址": "Loopback addresses only for security"]
+                     "未保存": "Unsaved", "出于安全考虑，仅支持本机回环地址": "Loopback addresses only for security",
+                     "动态 SOCKS5": "Dynamic SOCKS5", "当前首选": "Active choice", "连接与自愈": "Connection & self-healing",
+                     "已清空视图（磁盘日志保留）": "View cleared (disk log kept)", "已应用": "Applied"]
             .allSatisfy { L10n.t($0.key) == $0.value }
         L10n.apply(.chinese)
         check("F08b", "L10n：1.10.0+ 新增静态文案英文查表覆盖", enNew)

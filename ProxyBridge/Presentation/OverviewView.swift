@@ -321,13 +321,27 @@ struct OverviewView: View {
 // MARK: - 共享：流量路径（方向 = 真实业务流向）
 
 /// 纵向流量路径：Linux 应用 → SSH 反向隧道（→ Mac 本地代理）→ Mac 网络出口。
-/// 菜单栏面板与概览页共用。
+/// 菜单栏面板（内嵌于 serverCard）与概览页（独立卡片）共用。
 @MainActor
 struct TrafficPathView: View {
     @Environment(AppViewModel.self) private var model
+    var embedded: Bool = false
 
     var body: some View {
-        SectionCard {
+        Group {
+            if embedded {
+                pathContent
+            } else {
+                SectionCard {
+                    pathContent
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var pathContent: some View {
+        VStack(alignment: .leading, spacing: 0) {
             if model.displaysDynamicMode {
                 dynamicPath
             } else {
@@ -336,25 +350,51 @@ struct TrafficPathView: View {
         }
     }
 
+    private var triad: (local: HealthCheckDisplay, ssh: HealthCheckDisplay, remote: HealthCheckDisplay) {
+        model.healthTriad
+    }
+
+    private var isIdle: Bool {
+        model.currentSnapshot.phase == .idle
+    }
+
+    private var isTransitioning: Bool {
+        [.checking, .connecting, .reconnecting, .disconnecting].contains(model.currentSnapshot.phase)
+    }
+
     @ViewBuilder
     private var dynamicPath: some View {
-        pathNode(title: L10n.t("Linux 应用")) {
-            MonoText(text: remoteEndpointDisplay)
-            MetaLine(text: L10n.t("监听在 Linux 本机 · 仅 127.0.0.1"), tone: .green)
+        pathNode(
+            title: L10n.t("Linux 应用"),
+            symbol: "terminal",
+            tone: nodeTone(for: triad.remote, neutralWhenIdle: true)
+        ) {
+            endpointPill(remoteEndpointDisplay)
+            MetaLine(
+                text: isIdle ? "连接后监听在 Linux 本机 · 仅 127.0.0.1" : "监听在 Linux 本机 · 仅 127.0.0.1",
+                tone: isIdle ? nil : (triad.remote == .ok ? .green : nodeTone(for: triad.remote, neutralWhenIdle: true))
+            )
             if model.currentProfile?.httpAdapterEnabled == true {
-                MonoText(text: "HTTP \(model.currentProfile?.remoteHTTPListenDisplay ?? "—")", size: 11)
-                    .foregroundStyle(Palette.muted)
+                endpointPill("HTTP \(model.currentProfile?.remoteHTTPListenDisplay ?? "—")", subtle: true)
                 MetaLine(text: adapterBadgeText, tone: adapterBadgeTone)
             }
         }
-        pathEdge(label: L10n.t("SSH 反向隧道"))
-        pathNode(title: L10n.t("Mac 网络出口")) {
+        pathEdge(
+            label: L10n.t("SSH 反向隧道"),
+            tone: nodeTone(for: triad.ssh, neutralWhenIdle: true)
+        )
+        pathNode(
+            title: L10n.t("Mac 网络出口"),
+            symbol: "globe",
+            tone: nodeTone(for: triad.local, neutralWhenIdle: true)
+        ) {
             Text(L10n.t("使用 Mac 当前网络栈（系统网络 / Clash TUN）"))
                 .font(.footnote)
                 .foregroundStyle(Palette.ink)
-            MetaLine(text: L10n.t("模式 · ") + connectionModeLabel)
+                .fixedSize(horizontal: false, vertical: true)
+            MetaLine(text: L10n.t("模式 · ") + L10n.t(connectionModeLabel))
             if let egress = model.detection.egressIP {
-                MetaLine(text: L10n.t("出口 ") + egress)
+                endpointPill(L10n.t("出口 ") + egress, subtle: true)
                     .help(L10n.t("经本地代理观测到的出口 IP；变化即代表节点切换，应用会自动重新验证"))
             }
             if let profile = model.currentProfile, let since = model.connectedSince[profile.id] {
@@ -367,24 +407,60 @@ struct TrafficPathView: View {
 
     @ViewBuilder
     private var staticPath: some View {
-        pathNode(title: L10n.t("Linux 应用")) {
-            MonoText(text: remoteEndpointDisplay)
-            MetaLine(text: L10n.t("监听在 Linux 本机 · 仅 127.0.0.1"), tone: .green)
+        pathNode(
+            title: L10n.t("Linux 应用"),
+            symbol: "terminal",
+            tone: nodeTone(for: triad.remote, neutralWhenIdle: true)
+        ) {
+            endpointPill(remoteEndpointDisplay)
+            MetaLine(
+                text: isIdle ? "连接后监听在 Linux 本机 · 仅 127.0.0.1" : "监听在 Linux 本机 · 仅 127.0.0.1",
+                tone: isIdle ? nil : (triad.remote == .ok ? .green : nodeTone(for: triad.remote, neutralWhenIdle: true))
+            )
         }
-        pathEdge(label: L10n.t("SSH 反向隧道"))
-        pathNode(title: L10n.t("Mac 本地代理")) {
-            MonoText(text: localEndpointDisplay)
-            MetaLine(text: localRouteBadge)
+        pathEdge(
+            label: L10n.t("SSH 反向隧道"),
+            tone: nodeTone(for: triad.ssh, neutralWhenIdle: true)
+        )
+        pathNode(
+            title: L10n.t("Mac 本地代理"),
+            symbol: "point.3.connected.trianglepath.dotted",
+            tone: nodeTone(for: triad.local, neutralWhenIdle: triad.local != .ok)
+        ) {
+            endpointPill(localEndpointDisplay)
+            MetaLine(text: localRouteBadge, tone: triad.local == .ok ? .green : (triad.local == .failed ? .red : nil))
         }
-        pathEdge(label: L10n.t("本机出站"))
-        pathNode(title: L10n.t("Mac 网络出口")) {
+        pathEdge(
+            label: L10n.t("本机出站"),
+            tone: nodeTone(for: triad.local, neutralWhenIdle: triad.local != .ok)
+        )
+        pathNode(
+            title: L10n.t("Mac 网络出口"),
+            symbol: "globe",
+            tone: model.detection.egressIP != nil && triad.local == .ok ? .green : .gray
+        ) {
             if let egress = model.detection.egressIP {
-                MetaLine(text: L10n.t("出口 ") + egress)
+                endpointPill(L10n.t("出口 ") + egress, subtle: true)
                     .help(L10n.t("经本地代理观测到的出口 IP；变化即代表节点切换，应用会自动重新验证"))
             } else {
                 MetaLine(text: L10n.t("经系统网络栈出站"))
             }
         }
+    }
+
+    private func nodeTone(for display: HealthCheckDisplay, neutralWhenIdle: Bool) -> StatusTone {
+        if isIdle && neutralWhenIdle { return .gray }
+        if isTransitioning && display == .unknown { return .blue }
+        return display.tone
+    }
+
+    private func endpointPill(_ text: String, subtle: Bool = false) -> some View {
+        MonoText(text: text, weight: subtle ? .medium : .semibold, size: subtle ? 11 : 11.5)
+            .foregroundStyle(subtle ? Palette.muted : Palette.ink)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(Palette.softFill.opacity(subtle ? 0.55 : 0.9))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     /// 静态转发模式下的 Mac 本地代理端点（动态模式不渲染该节点）。
@@ -440,25 +516,46 @@ struct TrafficPathView: View {
         }
     }
 
-    private func pathNode<V: View>(title: String, @ViewBuilder content: () -> V) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.footnote)
-                .foregroundStyle(Palette.muted)
-            content()
+    private func pathNode<V: View>(title: String, symbol: String, tone: StatusTone, @ViewBuilder content: () -> V) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(Palette.tone(tone).opacity(tone == .gray ? 0.14 : 0.16))
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Palette.tone(tone))
+            }
+            .frame(width: 22, height: 22)
+            .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Palette.ink)
+                content()
+            }
         }
     }
 
-    private func pathEdge(label: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "arrow.down")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Palette.muted.opacity(0.7))
-            Text(label)
-                .font(.caption2)
-                .foregroundStyle(Palette.muted)
+    private func pathEdge(label: String, tone: StatusTone) -> some View {
+        HStack(spacing: 10) {
+            ZStack {
+                Rectangle()
+                    .fill(Palette.tone(tone).opacity(tone == .gray ? 0.3 : 0.45))
+                    .frame(width: 1.5, height: 22)
+            }
+            .frame(width: 22)
+
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.down")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Palette.tone(tone).opacity(0.85))
+                Text(label)
+                    .font(.caption2)
+                    .foregroundStyle(Palette.muted)
+            }
         }
-        .padding(.leading, 2)
+        .padding(.vertical, 2)
     }
 }
 

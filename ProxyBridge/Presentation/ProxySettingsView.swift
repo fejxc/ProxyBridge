@@ -9,13 +9,15 @@ struct ProxySettingsView: View {
     @State private var manualPort = 7897
     @State private var manualProtocol: ProxyProtocol = .http
     @State private var manualErrors: [String] = []
+    @State private var appliedManual = false
+    @State private var appliedResetTask: Task<Void, Never>?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             if model.currentProfile?.connectionMode == .reverseDynamic {
                 InfoBlock(text: "当前使用动态 SOCKS5：不需要 Mac 本地 HTTP/SOCKS 端口。此页的本地代理入口仅在切换到静态或自动模式时使用。")
             }
-            GroupBox(L10n.t("代理来源")) {
+            SectionCard(title: L10n.t("代理来源")) {
                 VStack(alignment: .leading, spacing: 14) {
                     Picker(L10n.t("模式"), selection: modeBinding) {
                         Text(L10n.t("自动检测")).tag(ProxySelectionMode.automatic)
@@ -33,7 +35,7 @@ struct ProxySettingsView: View {
             }
 
             if !model.detection.limitations.isEmpty {
-                GroupBox(L10n.t("限制与说明")) {
+                SectionCard(title: L10n.t("限制与说明")) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(model.detection.limitations, id: \.self) { limit in
                             Label(L10n.t(limit), systemImage: "exclamationmark.circle")
@@ -51,7 +53,9 @@ struct ProxySettingsView: View {
         .onChange(of: model.currentProfileId) { _, _ in
             loadManualFields()
             manualErrors = []
+            appliedManual = false
         }
+        .onDisappear { appliedResetTask?.cancel() }
     }
 
     /// 从当前 profile 的手动端点回填表单（无则保持默认初值）。
@@ -128,6 +132,23 @@ struct ProxySettingsView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
+    private var gridColumns: [GridItem] {
+        model.detection.candidates.count <= 1
+            ? [GridItem(.flexible())]
+            : [GridItem(.adaptive(minimum: 250), spacing: 10)]
+    }
+
+    /// 当前服务器在自动检测模式下实际会优先采用的候选端点 ID（静态/自动非动态回退时高亮提示）。
+    private var activeResolvedEndpointID: String? {
+        guard let profile = model.currentProfile,
+              profile.connectionMode != .reverseDynamic,
+              profile.proxySelectionMode == .automatic else { return nil }
+        switch EndpointResolver.resolve(profile: profile, detection: model.detection) {
+        case .auto(let ep), .manual(let ep): return ep.id
+        case .none: return nil
+        }
+    }
+
     private var detectedCard: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(alignment: .top, spacing: 12) {
@@ -150,16 +171,13 @@ struct ProxySettingsView: View {
                 MetaLine(text: "系统检测")
             }
 
-            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
+            LazyVGrid(columns: gridColumns, spacing: 10) {
                 ForEach(model.detection.candidates) { candidate in
                     candidateCard(candidate)
                 }
             }
         }
-        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.softFill)
-        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
     /// 时间格式化器创建开销高，进程内缓存复用（同 LogsView 的做法）。
@@ -176,12 +194,22 @@ struct ProxySettingsView: View {
     }
 
     private func candidateCard(_ candidate: ProxyCandidate) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
+        let isPreferred = candidate.endpoint.id == activeResolvedEndpointID
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
                 Text(candidate.endpoint.protocol.displayName + L10n.t(" 代理"))
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(Palette.ink)
-                Spacer()
+                if isPreferred {
+                    Text(L10n.t("当前首选"))
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Palette.blue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Palette.blue.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                Spacer(minLength: 4)
                 capabilityBadge(candidate.capability)
             }
             MonoText(text: candidate.endpoint.displayEndpoint, size: 11.5)
@@ -198,8 +226,14 @@ struct ProxySettingsView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.surface)
+        .background(Palette.softFill.opacity(0.65))
         .clipShape(RoundedRectangle(cornerRadius: 9))
+        .overlay {
+            if isPreferred {
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(Palette.blue.opacity(0.45), lineWidth: 1)
+            }
+        }
     }
 
     @ViewBuilder
@@ -252,15 +286,27 @@ struct ProxySettingsView: View {
                 }
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 Text(L10n.t("手动指定的优先级高于自动检测结果；连接前仍会实测验证。"))
                     .font(.footnote)
                     .foregroundStyle(Palette.muted)
                 Spacer()
+                if appliedManual {
+                    CopyFeedbackPill(text: "已应用")
+                }
                 Button {
                     manualErrors = model.applyManualEndpoint(
                         host: manualHost, port: manualPort, protocol: manualProtocol
                     )
+                    if manualErrors.isEmpty {
+                        appliedResetTask?.cancel()
+                        appliedManual = true
+                        appliedResetTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                            guard !Task.isCancelled else { return }
+                            appliedManual = false
+                        }
+                    }
                 } label: {
                     Text(L10n.t("应用手动代理"))
                 }

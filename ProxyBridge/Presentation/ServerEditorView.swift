@@ -370,12 +370,33 @@ struct ServerEditorForm: View {
                 }
             }
 
+            GroupBox(L10n.t("连接与自愈")) {
+                VStack(spacing: 12) {
+                    FormRow(label: "自动重连") {
+                        Toggle(L10n.t("网络波动时自动恢复 SSH 连接"), isOn: $profile.reconnectEnabled)
+                            .controlSize(.small)
+                    }
+                    FormRow(label: "自动修复",
+                            help: "连接还在但业务通路反复失败（如探测多次超时）时，自动重建隧道尝试修复。与上面的自动重连相互独立：关闭自动重连后本开关仍然生效。") {
+                        Toggle(L10n.t("业务通路反复失败时自动重建隧道"), isOn: $profile.autoRepairEnabled)
+                            .controlSize(.small)
+                    }
+                    FormRow(label: "启动后连接") {
+                        Toggle(L10n.t("App 启动后，自动连接此服务器"), isOn: $profile.connectAtLaunch)
+                            .controlSize(.small)
+                    }
+                }
+            }
+
             // 高级层：反向代理与端口设置。折叠态由状态标签解释实际模式，
-            // 校验出错时强制展开（binding get 端兜底），避免报错字段被藏起。
+            // 校验或上游凭据出错时强制展开（binding get 端兜底），避免报错字段被藏起。
             GroupBox {
                 DisclosureGroup(
                     isExpanded: Binding(
-                        get: { advancedExpanded || !validation.errors.isEmpty },
+                        get: {
+                            advancedExpanded || !validation.errors.isEmpty
+                                || upstreamUsernameError != nil || upstreamPasswordError != nil
+                        },
                         set: { advancedExpanded = $0 }
                     )
                 ) {
@@ -469,19 +490,6 @@ struct ServerEditorForm: View {
                         ))
                         .textFieldStyle(.roundedBorder)
                         .frame(minWidth: 300)
-                    }
-                    FormRow(label: "自动重连") {
-                        Toggle(L10n.t("网络波动时自动恢复 SSH 连接"), isOn: $profile.reconnectEnabled)
-                            .controlSize(.small)
-                    }
-                    FormRow(label: "自动修复",
-                            help: "连接还在但业务通路反复失败（如探测多次超时）时，自动重建隧道尝试修复。与上面的自动重连相互独立：关闭自动重连后本开关仍然生效。") {
-                        Toggle(L10n.t("业务通路反复失败时自动重建隧道"), isOn: $profile.autoRepairEnabled)
-                            .controlSize(.small)
-                    }
-                    FormRow(label: "启动后连接") {
-                        Toggle(L10n.t("App 启动后，自动连接此服务器"), isOn: $profile.connectAtLaunch)
-                            .controlSize(.small)
                     }
                 }
                 .padding(.top, 12)
