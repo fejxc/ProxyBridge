@@ -7,6 +7,8 @@ struct RemoteToolHintCard: View {
     let tool: RemoteCommandTemplate.RemoteTool
     let onRetry: () -> Void
     let onCopy: () -> Void
+    @State private var copied = false
+    @State private var copiedResetTask: Task<Void, Never>?
 
     var body: some View {
         SectionCard {
@@ -19,16 +21,26 @@ struct RemoteToolHintCard: View {
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(Palette.ink)
                 }
-                Text("端到端验证需要在服务器上运行 curl；缺少它时连接只能显示「未验证 ≠ 可用」。复制下方指引安装后重试验证。")
+                Text(L10n.t("端到端验证需要在服务器上运行 curl；缺少它时连接只能显示「未验证 ≠ 可用」。复制下方指引安装后重试验证。"))
                     .font(.footnote)
                     .foregroundStyle(Palette.muted)
                     .fixedSize(horizontal: false, vertical: true)
                 HStack(spacing: 8) {
                     Button {
                         onCopy()
+                        copiedResetTask?.cancel()
+                        copied = true
+                        copiedResetTask = Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                            guard !Task.isCancelled else { return }
+                            copied = false
+                        }
                     } label: {
-                        Label(L10n.t("复制安装指引"), systemImage: "doc.on.doc")
-                            .frame(maxWidth: .infinity)
+                        Label(
+                            copied ? L10n.t("已复制指引") : L10n.t("复制安装指引"),
+                            systemImage: copied ? "checkmark" : "doc.on.doc"
+                        )
+                        .frame(maxWidth: .infinity)
                     }
                     .controlSize(.large)
                     .buttonStyle(.borderedProminent)
@@ -43,6 +55,7 @@ struct RemoteToolHintCard: View {
                 }
             }
         }
+        .onDisappear { copiedResetTask?.cancel() }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.t("远端缺少 ") + tool.displayName)
     }

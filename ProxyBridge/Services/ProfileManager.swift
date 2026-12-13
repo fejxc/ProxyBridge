@@ -56,6 +56,8 @@ final class ProfileManager {
     var editorDraft: ServerProfile?
     /// 草稿对应的已保存基线（未保存变更检测）；新建草稿的基线即初始模板。
     private(set) var editorDraftBaseline: ServerProfile?
+    /// 按服务器 ID 暂存的未保存草稿：切换左侧服务器时不丢弃编辑，也不会把表单卡在上一台。
+    private var pendingDrafts: [UUID: ServerProfile] = [:]
     private var document: ProfilesDocument = .empty()
 
     var current: ServerProfile? {
@@ -115,11 +117,26 @@ final class ProfileManager {
 
     // MARK: - 选择与草稿
 
+    private func stashCurrentDraftIfDirty() {
+        guard !editorIsNewDraft, let draft = editorDraft, let baseline = editorDraftBaseline else { return }
+        if draft != baseline {
+            pendingDrafts[draft.id] = draft
+        } else {
+            pendingDrafts.removeValue(forKey: draft.id)
+        }
+    }
+
     func selectProfile(_ id: UUID) {
         guard profiles.contains(where: { $0.id == id }) else { return }
-        // 切换选择即离开「新建草稿」编辑态，编辑器需跟随展示被选服务器
+        if currentProfileId != id || editorIsNewDraft {
+            stashCurrentDraftIfDirty()
+        }
+        // 切换选择即离开「新建草稿」编辑态，编辑器跟随展示被选服务器（各自未保存草稿独立保留）
         editorIsNewDraft = false
         currentProfileId = id
+        let saved = profile(id: id)
+        editorDraft = pendingDrafts[id] ?? saved
+        editorDraftBaseline = saved
         persist()
         logStore.append(raw: "切换当前服务器：\(profiles.first { $0.id == id }?.name ?? "?")", level: .info, profileId: id)
     }
@@ -151,15 +168,22 @@ final class ProfileManager {
     func requestCreateProfile() {
         // 已在新建草稿态：不重置正在编辑的草稿（重复点击「添加服务器」不得清空已输入内容）
         guard !editorIsNewDraft || editorDraft == nil else { return }
+        stashCurrentDraftIfDirty()
         editorIsNewDraft = true
         editorDraft = makeNewProfileDraft()
         editorDraftBaseline = editorDraft
     }
 
-    /// 编辑器装载当前应显示的草稿：新建态沿用已有模板（兜底创建），否则取当前选中服务器。
+    /// 编辑器装载当前应显示的草稿：新建态沿用已有模板（兜底创建），否则取当前服务器（优先恢复未保存草稿）。
     func reloadEditorDraftFromCurrent() {
-        editorDraft = editorIsNewDraft ? (editorDraft ?? makeNewProfileDraft()) : current
-        editorDraftBaseline = editorDraft
+        if editorIsNewDraft {
+            editorDraft = editorDraft ?? makeNewProfileDraft()
+            editorDraftBaseline = editorDraft
+        } else {
+            let saved = current
+            editorDraft = saved.flatMap { pendingDrafts[$0.id] } ?? saved
+            editorDraftBaseline = saved
+        }
     }
 
     /// 编辑器保存草稿。校验失败的非法配置拒绝保存（U06「拒绝保存」半边）。
@@ -173,6 +197,7 @@ final class ProfileManager {
             )
             return false
         }
+        pendingDrafts.removeValue(forKey: profile.id)
         editorIsNewDraft = false
         upsert(profile)
         currentProfileId = profile.id
@@ -185,11 +210,36 @@ final class ProfileManager {
         return true
     }
 
+    /// 还原当前已有服务器的未保存修改，回到磁盘已保存配置。
+    func revertDraft() {
+        guard !editorIsNewDraft else { return }
+        if let id = currentProfileId {
+            pendingDrafts.removeValue(forKey: id)
+        }
+        let saved = current
+        editorDraft = saved
+        editorDraftBaseline = saved
+    }
+
     /// 放弃草稿。
     func discardDraft() {
+        if !editorIsNewDraft, let id = currentProfileId {
+            pendingDrafts.removeValue(forKey: id)
+        }
         editorIsNewDraft = false
         editorDraft = nil
         editorDraftBaseline = nil
+    }
+
+    /// 指定服务器是否存在尚未保存的草稿变更（供侧栏提示用）。
+    func hasPendingDraft(for id: UUID) -> Bool {
+        if !editorIsNewDraft, let draft = editorDraft, draft.id == id, let baseline = editorDraftBaseline {
+            return draft != baseline
+        }
+        if let stashed = pendingDrafts[id], let saved = profile(id: id) {
+            return stashed != saved
+        }
+        return false
     }
 
     // MARK: - CRUD
@@ -249,6 +299,33 @@ final class ProfileManager {
                 logStore.append(raw: "服务器「\(profile.name)」连接参数已修改，需要手动重连", level: .warning, profileId: profile.id)
             }
             logStore.append(raw: "已保存服务器「\(profile.name)」", level: .success, profileId: profile.id)
+            if !editorIsNewDraft, editorDraft?.id == profile.id {
+                if editorDraft == editorDraftBaseline {
+                    editorDraft = profile
+                    editorDraftBaseline = profile
+                } else {
+                    if old.rememberPassword != profile.rememberPassword {
+                        editorDraft?.rememberPassword = profile.rememberPassword
+                    }
+                    if old.proxySelectionMode != profile.proxySelectionMode {
+                        editorDraft?.proxySelectionMode = profile.proxySelectionMode
+                    }
+                    if old.manualEndpoint != profile.manualEndpoint {
+                        editorDraft?.manualEndpoint = profile.manualEndpoint
+                    }
+                    editorDraftBaseline = profile
+                }
+            } else if pendingDrafts[profile.id] != nil {
+                if old.rememberPassword != profile.rememberPassword {
+                    pendingDrafts[profile.id]?.rememberPassword = profile.rememberPassword
+                }
+                if old.proxySelectionMode != profile.proxySelectionMode {
+                    pendingDrafts[profile.id]?.proxySelectionMode = profile.proxySelectionMode
+                }
+                if old.manualEndpoint != profile.manualEndpoint {
+                    pendingDrafts[profile.id]?.manualEndpoint = profile.manualEndpoint
+                }
+            }
         } else {
             profiles.append(profile)
             onProfileAdded(profile.id)
@@ -264,6 +341,7 @@ final class ProfileManager {
     /// 删除前的安全检查：活跃连接先断开（由本 App 管理的进程）。
     func delete(_ id: UUID) {
         onProfileRemoving(id) // 宿主：断开隧道、清密码/通知/快照/冲突卡等会话侧状态
+        pendingDrafts.removeValue(forKey: id)
         if editorDraft?.id == id {
             editorDraft = nil
             editorDraftBaseline = nil

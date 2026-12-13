@@ -91,7 +91,7 @@ struct StatusTag: View {
         .background(Palette.tone(tone).opacity(0.12))
         .clipShape(Capsule())
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("状态：\(text)")
+        .accessibilityLabel(L10n.t("状态：") + text)
     }
 }
 
@@ -108,7 +108,7 @@ struct MetaLine: View {
                     .fill(Palette.tone(tone))
                     .frame(width: 5, height: 5)
             }
-            Text(text)
+            Text(L10n.t(text))
                 .font(.caption2)
                 .foregroundStyle(Palette.muted)
                 .lineLimit(1)
@@ -146,7 +146,7 @@ struct HealthCheckRow: View {
             Spacer(minLength: 0)
         }
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)：\(detail)")
+        .accessibilityLabel("\(title)\(L10n.t("："))\(detail)")
     }
 
     private var fillColor: Color {
@@ -223,5 +223,73 @@ struct InfoBlock: View {
         .background(Palette.softFill)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .accessibilityElement(children: .combine)
+    }
+}
+
+/// 剪贴板/保存瞬时确认标识（颜色 + 图标 + 文案，不占多行空间）。
+@MainActor
+struct CopyFeedbackPill: View {
+    let text: String
+
+    var body: some View {
+        Label(L10n.t(text), systemImage: "checkmark.circle.fill")
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(Palette.green)
+            .lineLimit(1)
+            .transition(.opacity)
+    }
+}
+
+/// 服务器标题切换器：单台时仅静态标题；多台时内联弹出选择菜单，省去重复下拉框。
+@MainActor
+struct ServerTitleSwitcher: View {
+    @Environment(AppViewModel.self) private var model
+    var font: Font = .body.weight(.semibold)
+
+    var body: some View {
+        let name = model.currentProfile?.name ?? "—"
+        if model.profiles.count > 1 {
+            Menu {
+                Picker(L10n.t("选择服务器"), selection: Binding(
+                    get: { model.currentProfileId },
+                    set: { if let id = $0 { model.selectProfile(id) } }
+                )) {
+                    ForEach(model.profiles) { profile in
+                        Text(menuTitle(for: profile))
+                            .tag(Optional(profile.id))
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                HStack(spacing: 5) {
+                    Text(name)
+                        .font(font)
+                        .foregroundStyle(Palette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Palette.muted)
+                }
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .accessibilityLabel(L10n.t("选择当前服务器"))
+        } else {
+            Text(name)
+                .font(font)
+                .foregroundStyle(Palette.ink)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func menuTitle(for profile: ServerProfile) -> String {
+        guard let snap = model.snapshots[profile.id], snap.phase != .idle else {
+            return profile.name
+        }
+        return "\(profile.name)（\(TunnelStatusPresentation.overall(for: snap).title)）"
     }
 }

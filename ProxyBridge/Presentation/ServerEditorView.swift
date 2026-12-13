@@ -34,14 +34,17 @@ struct ServerEditorView: View {
             }
         }
         .task(id: editSourceId) {
+            if !model.editorIsNewDraft && model.editorDraft?.id != model.currentProfileId {
+                model.reloadEditorDraftFromCurrent()
+            }
             if showUnsavedProtection, let current = model.editorDraft, let baseline = model.editorDraftBaseline,
                current != baseline {
                 // 保留用户正在编辑的草稿，改为提示；绝不静默丢弃（含窗口重开后的恢复）
                 showUnsavedBanner = true
-                return
+            } else {
+                showUnsavedBanner = false
+                model.reloadEditorDraftFromCurrent()
             }
-            showUnsavedBanner = false
-            model.reloadEditorDraftFromCurrent()
             refreshStoredPasswordFlag()
             refreshUpstreamSecretFlag()
         }
@@ -95,6 +98,7 @@ struct ServerEditorView: View {
             }
             ServerEditorForm(
                 profile: draftBinding,
+                baseline: model.editorDraftBaseline,
                 isNew: model.editorIsNewDraft,
                 snapshotPhase: model.snapshots[draftBinding.wrappedValue.id]?.phase,
                 hasStoredPassword: draftHasStoredPassword,
@@ -109,13 +113,19 @@ struct ServerEditorView: View {
                     // 先归一化用户名（trim），再校验；密码走钥匙串闭包，不进 profile
                     var normalized = profile
                     normalized.upstreamAuthUsername = ServerProfile.normalizedUpstreamUsername(normalized.upstreamAuthUsername)
-                    guard ServerProfileRule.validate(normalized).isValid else { return }
+                    guard ServerProfileRule.validate(normalized).isValid else { return false }
                     if model.saveDraftProfile(normalized) {
                         model.applyUpstreamSecret(for: normalized.id, action: secretAction)
                         self.showUnsavedBanner = false
                         self.refreshStoredPasswordFlag()
                         refreshUpstreamSecretFlag()
+                        return true
                     }
+                    return false
+                },
+                onRevert: {
+                    model.revertDraft()
+                    self.showUnsavedBanner = false
                 },
                 onDiscard: {
                     model.discardDraft()
@@ -124,6 +134,7 @@ struct ServerEditorView: View {
                     model.deleteProfile(profile.id)
                 }
             )
+            .id(editSourceId)
         }
     }
 
@@ -229,12 +240,14 @@ struct SSHConfigImportSheet: View {
 @MainActor
 struct ServerEditorForm: View {
     @Binding var profile: ServerProfile
+    let baseline: ServerProfile?
     let isNew: Bool
     let snapshotPhase: TunnelPhase?
     let hasStoredPassword: Bool
     let hasStoredUpstreamPassword: Bool
     let onForgetStoredPassword: () -> Void
-    let onSave: (ServerProfile, UpstreamSecretAction) -> Void
+    let onSave: (ServerProfile, UpstreamSecretAction) -> Bool
+    let onRevert: () -> Void
     let onDiscard: () -> Void
     let onDelete: (ServerProfile) -> Void
 
@@ -244,8 +257,14 @@ struct ServerEditorForm: View {
     @State private var advancedExpanded = false
     /// 上游代理密码：只在表单内存中，保存时经闭包写入钥匙串（不进 profile/配置文件）。
     @State private var upstreamPassword = ""
+    @State private var savedConfirmation = false
+    @State private var savedResetTask: Task<Void, Never>?
 
     private var validation: ProfileValidation { ServerProfileRule.validate(profile) }
+
+    private var hasUnsavedChanges: Bool {
+        isNew || (baseline.map { profile != $0 } ?? false) || !upstreamPassword.isEmpty
+    }
 
     private var upstreamAuthEnabled: Bool { profile.upstreamAuthUsername != nil }
 
@@ -302,7 +321,7 @@ struct ServerEditorForm: View {
                     FormRow(label: L10n.t("认证方式")) {
                         Picker(L10n.t("认证方式"), selection: $profile.authMode) {
                             ForEach(AuthenticationMode.allCases, id: \.self) { mode in
-                                Text(mode.displayName).tag(mode)
+                                Text(L10n.t(mode.displayName)).tag(mode)
                             }
                         }
                         .pickerStyle(.menu)
@@ -364,7 +383,7 @@ struct ServerEditorForm: View {
                     FormRow(label: L10n.t("连接模式"), help: "自动模式优先使用真实验证通过的本地代理，否则切换到 OpenSSH 动态 SOCKS5。") {
                         Picker(L10n.t("连接模式"), selection: $profile.connectionMode) {
                             ForEach(ConnectionMode.allCases, id: \.self) { mode in
-                                Text(mode.displayName).tag(mode)
+                                Text(L10n.t(mode.displayName)).tag(mode)
                             }
                         }
                         .pickerStyle(.menu)
@@ -444,7 +463,7 @@ struct ServerEditorForm: View {
                     }
                     FormRow(label: "业务验证目标",
                             help: "远端「已连接」结论基于对该目标的真实请求。留空使用默认目标 api.openai.com；填写你实际要用的服务地址（如 https://api.anthropic.com），验证通过才代表该业务可达。") {
-                        TextField("https://（可选）", text: Binding(
+                        TextField(L10n.t("https://（可选）"), text: Binding(
                             get: { profile.probeTargetURL ?? "" },
                             set: { profile.probeTargetURL = $0.isEmpty ? nil : $0 }
                         ))
@@ -485,7 +504,7 @@ struct ServerEditorForm: View {
             if !validation.errors.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(validation.errors, id: \.self) { err in
-                        Label(err, systemImage: "xmark.circle.fill")
+                        Label(L10n.t(err), systemImage: "xmark.circle.fill")
                             .font(.subheadline)
                             .foregroundStyle(Palette.red)
                     }
@@ -496,14 +515,14 @@ struct ServerEditorForm: View {
             if !validation.warnings.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(validation.warnings, id: \.self) { warn in
-                        Label(warn, systemImage: "exclamationmark.triangle.fill")
+                        Label(L10n.t(warn), systemImage: "exclamationmark.triangle.fill")
                             .font(.subheadline)
                             .foregroundStyle(Palette.orange)
                     }
                 }
             }
 
-            HStack {
+            HStack(spacing: 10) {
                 Button(role: .destructive) {
                     confirmDelete = true
                 } label: {
@@ -521,20 +540,45 @@ struct ServerEditorForm: View {
                 }
 
                 Spacer()
+                if savedConfirmation {
+                    Label(L10n.t("已保存"), systemImage: "checkmark.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(Palette.green)
+                }
                 if isNew {
                     Button(L10n.t("放弃")) { onDiscard() }
                         .controlSize(.large)
+                } else if hasUnsavedChanges {
+                    Button(L10n.t("还原修改")) {
+                        upstreamPassword = ""
+                        onRevert()
+                    }
+                    .controlSize(.large)
                 }
                 Button {
-                    onSave(profile, upstreamSecretAction)
+                    if onSave(profile, upstreamSecretAction) {
+                        upstreamPassword = ""
+                        triggerSavedConfirmation()
+                    }
                 } label: {
                     Text(L10n.t("保存更改"))
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(!validation.isValid || upstreamUsernameError != nil || upstreamPasswordError != nil)
+                .disabled(!validation.isValid || upstreamUsernameError != nil || upstreamPasswordError != nil || (!isNew && !hasUnsavedChanges))
                 .keyboardShortcut(.defaultAction)
             }
+        }
+        .onDisappear { savedResetTask?.cancel() }
+    }
+
+    private func triggerSavedConfirmation() {
+        savedResetTask?.cancel()
+        savedConfirmation = true
+        savedResetTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            savedConfirmation = false
         }
     }
 
@@ -542,16 +586,16 @@ struct ServerEditorForm: View {
         switch profile.connectionMode {
         case .automatic:
             if profile.proxySelectionMode == .manual, let ep = profile.manualEndpoint {
-                return "自动：先验证手动入口 \(ep.displayEndpoint) · \(ep.protocol.displayName)，失败后使用动态 SOCKS5"
+                return L10n.t("自动：先验证手动入口 ") + "\(ep.displayEndpoint) · \(ep.protocol.displayName)" + L10n.t("，失败后使用动态 SOCKS5")
             }
-            return "自动：优先实测本地入口；无可用入口时切换动态 SOCKS5"
+            return L10n.t("自动：优先实测本地入口；无可用入口时切换动态 SOCKS5")
         case .staticForward:
             if profile.proxySelectionMode == .manual, let ep = profile.manualEndpoint {
-                return "静态转发 · \(ep.displayEndpoint) · \(ep.protocol.displayName)"
+                return L10n.t("静态转发 · ") + "\(ep.displayEndpoint) · \(ep.protocol.displayName)"
             }
-            return "静态转发 · 连接前验证系统/环境代理入口"
+            return L10n.t("静态转发 · 连接前验证系统/环境代理入口")
         case .reverseDynamic:
-            return "动态 SOCKS5 · 使用 Mac 网络栈 · 不需要本地代理端口"
+            return L10n.t("动态 SOCKS5 · 使用 Mac 网络栈 · 不需要本地代理端口")
         }
     }
 
@@ -566,8 +610,8 @@ struct ServerEditorForm: View {
 
     private func browseKeyFile() {
         let panel = NSOpenPanel()
-        panel.title = "选择私钥文件"
-        panel.message = "仅保存文件路径引用，不读取密钥内容"
+        panel.title = L10n.t("选择私钥文件")
+        panel.message = L10n.t("仅保存文件路径引用，不读取密钥内容")
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
@@ -585,7 +629,7 @@ struct PortField: View {
     var prompt: String
 
     var body: some View {
-        TextField(prompt, value: $value, format: .number)
+        TextField(L10n.t(prompt), value: $value, format: .number)
             .textFieldStyle(.roundedBorder)
             .frame(minWidth: 110)
             .monospacedDigit()

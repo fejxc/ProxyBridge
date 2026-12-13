@@ -23,15 +23,17 @@ struct OverviewView: View {
                     connectionInfoCard
                     // 流量统计仅静态转发：动态 SOCKS5 无诚实数据源（同菜单栏约定）
                     if !model.displaysDynamicMode, let profile = model.currentProfile {
-                        TrafficStatsView(
-                            session: model.trafficStore.session(for: profile.id),
-                            connected: model.currentSnapshot.sshProcessRunning &&
-                                [.connected, .degraded].contains(model.currentSnapshot.phase),
-                            lifetimeTotal: model.trafficTotals.hasData(for: profile.id)
-                                ? model.trafficTotals.totals(for: profile.id).uploadBytes
-                                    + model.trafficTotals.totals(for: profile.id).downloadBytes
-                                : nil
-                        )
+                        SectionCard {
+                            TrafficStatsView(
+                                session: model.trafficStore.session(for: profile.id),
+                                connected: model.currentSnapshot.sshProcessRunning &&
+                                    [.connected, .degraded].contains(model.currentSnapshot.phase),
+                                lifetimeTotal: model.trafficTotals.hasData(for: profile.id)
+                                    ? model.trafficTotals.totals(for: profile.id).uploadBytes
+                                        + model.trafficTotals.totals(for: profile.id).downloadBytes
+                                    : nil
+                            )
+                        }
                     }
                     RecoveryTraceCard()
                     linksRow
@@ -125,10 +127,7 @@ struct OverviewView: View {
                 }
                 .frame(width: 42, height: 42)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.currentProfile?.name ?? "—")
-                        .font(.title3.weight(.semibold))
-                        .foregroundStyle(Palette.ink)
-                        .lineLimit(1)
+                    ServerTitleSwitcher(font: .title3.weight(.semibold))
                     MonoText(text: model.currentProfile?.displayTarget ?? "—", weight: .medium, size: 11)
                         .foregroundStyle(Palette.muted)
                 }
@@ -230,11 +229,11 @@ struct OverviewView: View {
     // MARK: 连接信息
 
     private var connectionInfoCard: some View {
-        GroupBox(L10n.t("连接信息")) {
+        SectionCard(title: L10n.t("连接信息")) {
             VStack(spacing: 10) {
                 infoRow(L10n.t("服务器地址"), mono: serverAddress)
                 infoRow(L10n.t("用户名"), value: model.currentProfile?.username ?? "—")
-                infoRow(L10n.t("认证方式"), value: model.currentProfile?.authMode.displayName ?? "—")
+                infoRow(L10n.t("认证方式"), value: model.currentProfile.map { L10n.t($0.authMode.displayName) } ?? "—")
                 if let profile = model.currentProfile, let since = model.connectedSince[profile.id] {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         infoRow(
@@ -304,6 +303,9 @@ struct OverviewView: View {
             }
             .menuStyle(.borderlessButton)
             .help(L10n.t("复制 Linux 侧使用命令（环境变量 / git / npm / pip / Docker）；不修改服务器配置"))
+            if let feedback = model.copyFeedbackMessage {
+                CopyFeedbackPill(text: feedback)
+            }
             Spacer(minLength: 0)
             Button {
                 model.openSettings(tab: .logs)

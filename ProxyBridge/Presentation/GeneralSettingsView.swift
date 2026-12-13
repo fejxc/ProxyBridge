@@ -103,7 +103,7 @@ struct GeneralSettingsView: View {
                     ) {
                         Picker(L10n.t("界面语言"), selection: languageBinding) {
                             ForEach(AppLanguage.allCases, id: \.self) { lang in
-                                Text(lang.displayName).tag(lang)
+                                Text(L10n.t(lang.displayName)).tag(lang)
                             }
                         }
                         .labelsHidden()
@@ -203,7 +203,7 @@ struct GeneralSettingsView: View {
         }
         .padding(.vertical, 9)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title)。\(subtitle)")
+        .accessibilityLabel("\(L10n.t(title))\(L10n.t("。"))\(L10n.t(subtitle))")
     }
 
     // MARK: 绑定

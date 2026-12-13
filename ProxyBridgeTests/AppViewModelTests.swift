@@ -649,4 +649,73 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertTrue(model.menuBarAccessibilityTitle.contains("2 台活跃"), model.menuBarAccessibilityTitle)
         XCTAssertTrue(model.menuBarAccessibilityTitle.contains("服务器B"), "最需注意的服务器要点名")
     }
+
+    /// P0 草稿状态机：切换服务器时不卡在上一台草稿，原草稿独立保留并可还原。
+    func testEditorDraftSwitchesCleanlyBetweenServersAndReverts() throws {
+        let temp = withTempDir()
+        defer { temp.removeAll() }
+        let (model, _, _) = makeModel(directory: temp.url)
+        pinChineseForTesting()
+
+        let a = validProfile(name: "A")
+        let b = ServerProfile(name: "B", host: "10.0.0.2", sshPort: 22, username: "u2", remotePort: 17892)
+        model.saveDraftProfile(a)
+        model.saveDraftProfile(b)
+        model.selectProfile(a.id)
+        model.reloadEditorDraftFromCurrent()
+
+        var draftA = try XCTUnwrap(model.editorDraft)
+        draftA.host = "10.8.8.8"
+        model.editorDraft = draftA
+        XCTAssertTrue(model.hasPendingDraft(for: a.id))
+        XCTAssertFalse(model.hasPendingDraft(for: b.id))
+
+        model.selectProfile(b.id)
+        XCTAssertEqual(model.editorDraft?.id, b.id, "切到 B 后编辑器必须展示 B，不得卡在 A")
+        XCTAssertEqual(model.editorDraft?.host, b.host)
+        XCTAssertTrue(model.hasPendingDraft(for: a.id), "A 的未保存修改应独立保留")
+
+        model.selectProfile(a.id)
+        XCTAssertEqual(model.editorDraft?.host, "10.8.8.8", "切回 A 应恢复之前的未保存草稿")
+        XCTAssertNotEqual(model.editorDraft, model.editorDraftBaseline)
+
+        model.revertDraft()
+        XCTAssertEqual(model.editorDraft?.host, a.host)
+        XCTAssertEqual(model.editorDraft, model.editorDraftBaseline)
+        XCTAssertFalse(model.hasPendingDraft(for: a.id))
+    }
+
+    /// P1 复制反馈：复制命令/日志时更新瞬时状态标识。
+    func testCopyActionsTriggerTransientFeedback() {
+        let temp = withTempDir()
+        defer { temp.removeAll() }
+        let (model, _, _) = makeModel(directory: temp.url)
+        pinChineseForTesting()
+
+        var copied: [String] = []
+        model.writeToPasteboard = { copied.append($0) }
+        model.saveDraftProfile(validProfile(name: "A"))
+        XCTAssertNil(model.copyFeedbackMessage)
+        model.copyRemoteCommandToPasteboard()
+        XCTAssertEqual(model.copyFeedbackMessage, "已复制")
+        XCTAssertEqual(copied.count, 1)
+    }
+
+    /// P0 L10n 补齐抽检：英文模式下新增文案与漏翻键完整映射。
+    func testNewUIKeysTranslateInEnglish() {
+        L10n.apply(.english)
+        defer { L10n.apply(.chinese) }
+        let expected: [String: String] = [
+            "跟随系统": "System",
+            "已保存": "Saved",
+            "还原修改": "Revert changes",
+            "已复制": "Copied",
+            "未保存": "Unsaved",
+            "出于安全考虑，仅支持本机回环地址": "Loopback addresses only for security",
+            "内容与日志同规则脱敏；可在附加到 issue 前打开检查。": "Redacted with the same rules as logs; you can review it before attaching to an issue.",
+        ]
+        for (zh, en) in expected {
+            XCTAssertEqual(L10n.t(zh), en)
+        }
+    }
 }

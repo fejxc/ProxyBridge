@@ -13,6 +13,13 @@ struct MenuBarView: View {
     @State private var confirmQuitResetTask: Task<Void, Never>?
     /// 健康检查详情默认折叠；手动展开与「含失败自动展开」取或。
     @State private var showAllChecks = false
+    /// 记录中间可滚动区域的自然高度：内容短时贴合自适应，超长时限制在屏幕可见区内滚动，保证底部操作按钮永不被挤出视野。
+    @State private var scrollContentHeight: CGFloat = 0
+
+    private var maxMiddleHeight: CGFloat {
+        let screenHeight = NSScreen.main?.visibleFrame.height ?? 900
+        return max(300, min(560, screenHeight - 250))
+    }
 
     /// 打开设置并把窗口带到前台（菜单栏应用无 Dock 图标，必须显式激活）。
     private func openSettingsFront(tab: SettingsTab) {
@@ -51,10 +58,52 @@ struct MenuBarView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            header
-            if confirmQuit {
-                quitConfirmBar
+            VStack(alignment: .leading, spacing: 12) {
+                header
+                if confirmQuit {
+                    quitConfirmBar
+                }
             }
+            .padding(.horizontal, 16)
+
+            ScrollView(.vertical) {
+                scrollableBody
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 2)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear
+                                .preference(key: MenuBarScrollHeightKey.self, value: proxy.size.height)
+                        }
+                    }
+            }
+            .scrollIndicators(.automatic)
+            .frame(height: scrollContentHeight > 0 ? min(scrollContentHeight, maxMiddleHeight) : nil)
+            .onPreferenceChange(MenuBarScrollHeightKey.self) { height in
+                MainActor.assumeIsolated {
+                    if abs(scrollContentHeight - height) > 0.5 {
+                        scrollContentHeight = height
+                    }
+                }
+            }
+
+            if !model.profiles.isEmpty {
+                VStack(alignment: .leading, spacing: 12) {
+                    actions
+                    links
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+        .padding(.vertical, 16)
+        .frame(width: 368)
+        .background(.regularMaterial)
+        .onDisappear { cancelQuit() }
+    }
+
+    @ViewBuilder
+    private var scrollableBody: some View {
+        VStack(alignment: .leading, spacing: 14) {
             if let update = model.updateInfo {
                 updateBanner(update)
             }
@@ -85,24 +134,20 @@ struct MenuBarView: View {
                 }
                 // 流量统计仅静态转发模式渲染：动态 SOCKS5 无诚实数据源，不占面板空间。
                 if !model.displaysDynamicMode, let profile = model.currentProfile {
-                    TrafficStatsView(
-                        session: model.trafficStore.session(for: profile.id),
-                        connected: model.currentSnapshot.sshProcessRunning &&
-                            [.connected, .degraded].contains(model.currentSnapshot.phase),
-                        lifetimeTotal: model.trafficTotals.hasData(for: profile.id)
-                            ? model.trafficTotals.totals(for: profile.id).uploadBytes
-                                + model.trafficTotals.totals(for: profile.id).downloadBytes
-                            : nil
-                    )
+                    SectionCard {
+                        TrafficStatsView(
+                            session: model.trafficStore.session(for: profile.id),
+                            connected: model.currentSnapshot.sshProcessRunning &&
+                                [.connected, .degraded].contains(model.currentSnapshot.phase),
+                            lifetimeTotal: model.trafficTotals.hasData(for: profile.id)
+                                ? model.trafficTotals.totals(for: profile.id).uploadBytes
+                                    + model.trafficTotals.totals(for: profile.id).downloadBytes
+                                : nil
+                        )
+                    }
                 }
-                actions
-                links
             }
         }
-        .padding(16)
-        .frame(width: 368)
-        .background(.regularMaterial)
-        .onDisappear { cancelQuit() }
     }
 
     /// 退出确认条：面板内联，不依赖系统对话框。
@@ -302,29 +347,13 @@ struct MenuBarView: View {
                     }
                     .frame(width: 38, height: 38)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(model.currentProfile?.name ?? "—")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(Palette.ink)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        ServerTitleSwitcher(font: .body.weight(.semibold))
                         MonoText(text: model.currentProfile?.displayTarget ?? "—", weight: .medium, size: 11)
                             .foregroundStyle(Palette.muted)
                     }
                     Spacer(minLength: 4)
                     StatusTag(text: model.overallPresentation.title, tone: model.overallPresentation.tone)
                 }
-
-                Picker(L10n.t("选择服务器"), selection: Binding(
-                    get: { model.currentProfileId },
-                    set: { if let id = $0 { model.selectProfile(id) } }
-                )) {
-                    ForEach(model.profiles) { p in
-                        Text(p.name).tag(Optional(p.id))
-                    }
-                }
-                .pickerStyle(.menu)
-                .controlSize(.large)
-                .accessibilityLabel(L10n.t("选择当前服务器"))
 
                 Divider()
 
@@ -523,18 +552,10 @@ struct MenuBarView: View {
             }
             .menuStyle(.borderlessButton)
             .help(L10n.t("复制 Linux 侧使用命令（环境变量 / git / npm / pip / Docker）；不修改服务器配置"))
-            Spacer(minLength: 0)
-            if let update = model.updateInfo {
-                Button {
-                    model.openReleasePage()
-                } label: {
-                    Label(L10n.t("新版本 ") + "v\(update.latestVersion)", systemImage: "arrow.up.circle.fill")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Palette.blue)
-                }
-                .buttonStyle(.link)
-                .help(L10n.t("打开发布页下载新版本"))
+            if let feedback = model.copyFeedbackMessage {
+                CopyFeedbackPill(text: feedback)
             }
+            Spacer(minLength: 0)
             Button {
                 openSettingsFront(tab: .logs)
             } label: {
@@ -543,5 +564,12 @@ struct MenuBarView: View {
             }
             .buttonStyle(.link)
         }
+    }
+}
+
+private struct MenuBarScrollHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }

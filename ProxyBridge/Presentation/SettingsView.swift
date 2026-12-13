@@ -31,23 +31,49 @@ struct SettingsView: View {
             }
             Section {
                 ForEach(model.profiles) { profile in
+                    let selected = profile.id == model.currentProfileId
+                    let dirty = model.hasPendingDraft(for: profile.id)
                     Button {
                         model.selectProfile(profile.id)
-                        model.openSettings(tab: .servers)
+                        if model.settingsTab == .general {
+                            model.openSettings(tab: .overview)
+                        }
                     } label: {
                         HStack(spacing: 7) {
                             Circle()
                                 .fill(profileColor(profile.id))
                                 .frame(width: 7, height: 7)
                             Text(profile.name)
-                                .font(.subheadline)
+                                .font(.subheadline.weight(selected ? .semibold : .regular))
+                                .foregroundStyle(Palette.ink)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
-                            Spacer(minLength: 0)
+                            Spacer(minLength: 4)
+                            if dirty {
+                                Text(L10n.t("未保存"))
+                                    .font(.caption2)
+                                    .foregroundStyle(Palette.orange)
+                            }
                         }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(selected ? Color.accentColor.opacity(0.16) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("服务器 \(profile.name)\(isConnected(profile.id) ? "，已连接" : "")")
+                    .contextMenu {
+                        Button(L10n.t("编辑配置")) {
+                            model.selectProfile(profile.id)
+                            model.openSettings(tab: .servers)
+                        }
+                    }
+                    .accessibilityLabel(
+                        L10n.t("服务器 ") + profile.name + (isConnected(profile.id) ? L10n.t("，已连接") : "")
+                    )
                 }
                 Button {
                     model.openSettings(tab: .servers)
@@ -68,12 +94,14 @@ struct SettingsView: View {
     }
 
     private func profileColor(_ id: UUID) -> Color {
-        isConnected(id) ? Palette.green : Palette.muted.opacity(0.6)
+        guard let snap = model.snapshots[id], snap.phase != .idle else {
+            return Palette.muted.opacity(0.55)
+        }
+        return Palette.tone(TunnelStatusPresentation.overall(for: snap).tone)
     }
 
     private func isConnected(_ id: UUID) -> Bool {
-        let phase = model.snapshots[id]?.phase
-        return phase == .connected || phase == .degraded
+        model.snapshots[id]?.phase == .connected
     }
 
     // MARK: 内容区
@@ -118,7 +146,17 @@ struct SettingsView: View {
                     .foregroundStyle(Palette.muted)
             }
             Spacer(minLength: 12)
-            StatusTag(text: model.overallPresentation.title, tone: model.overallPresentation.tone)
+            if model.settingsTab != .general {
+                HStack(spacing: 8) {
+                    if let name = model.currentProfile?.name {
+                        Text(name)
+                            .font(.footnote)
+                            .foregroundStyle(Palette.muted)
+                            .lineLimit(1)
+                    }
+                    StatusTag(text: model.overallPresentation.title, tone: model.overallPresentation.tone)
+                }
+            }
         }
     }
 }

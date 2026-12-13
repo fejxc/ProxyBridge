@@ -91,7 +91,7 @@ struct TrafficStatsView: View {
             }
             .font(.caption)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 2)
         .accessibilityElement(children: .contain)
     }
 

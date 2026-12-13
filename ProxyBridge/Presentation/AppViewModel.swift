@@ -87,6 +87,10 @@ final class AppViewModel {
     var editorDraftBaseline: ServerProfile? { profileManager.editorDraftBaseline }
     /// 编辑器装载当前应显示的草稿（新建态沿用模板 / 编辑态取当前选中服务器）。
     func reloadEditorDraftFromCurrent() { profileManager.reloadEditorDraftFromCurrent() }
+    /// 还原当前已有服务器的未保存修改。
+    func revertDraft() { profileManager.revertDraft() }
+    /// 指定服务器是否存在未保存草稿变更。
+    func hasPendingDraft(for id: UUID) -> Bool { profileManager.hasPendingDraft(for: id) }
 
     private(set) var snapshots: [UUID: TunnelSnapshot] = [:]
     private(set) var detection = ProxyDetectionState()
@@ -101,6 +105,11 @@ final class AppViewModel {
     /// 空状态与服务器编辑页共用同一入口（概览页不在编辑器视图层级内）。
     var sshConfigImportEntries: [SSHConfigEntry]?
     var showSettingsWindow: (() -> Void)?
+    /// 剪贴板写入钩子（生产写 NSPasteboard.general；测试可替身以免污染宿主剪贴板）。
+    var writeToPasteboard: (String) -> Void = { text in
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
 
     // MARK: - 主机指纹引导（P0：首次连接免终端）
     /// 等待用户核对主机指纹的 profile（nil = 无）。
@@ -194,6 +203,9 @@ final class AppViewModel {
     private static let pathRevalidationCooldown: TimeInterval = 10
     /// App 退出清理观察者（PRD F05：退出时清理自身 SSH 子进程）。
     private var terminateObserver: (any NSObjectProtocol)?
+    /// 剪贴板复制成功后的瞬时反馈文本（约 1.8 秒后自动收起）。
+    private(set) var copyFeedbackMessage: String?
+    private var copyFeedbackTask: Task<Void, Never>?
 
     // MARK: - 初始化
 
@@ -851,7 +863,7 @@ final class AppViewModel {
     var primaryAction: PrimaryAction {
         switch currentSnapshot.phase {
         case .idle, .error, .authRequired:
-            return currentProfile == nil ? .busy("未选择服务器") : .connect
+            return currentProfile == nil ? .busy(L10n.t("未选择服务器")) : .connect
         case .checking, .connecting, .reconnecting, .disconnecting:
             return .busy(L10n.t("处理中…"))
         case .connected, .degraded:
@@ -1237,8 +1249,8 @@ final class AppViewModel {
     func copyRemoteToolInstallHint() {
         guard let tool = remoteToolHint else { return }
         let text = RemoteCommandTemplate.installHintCommands(component: tool)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        writeToPasteboard(text)
+        flashCopyFeedback("已复制指引")
         logStore.append(raw: "已复制远端 \(tool.displayName) 安装指引；安装后点「检查连接」重新验证", level: .info, profileId: currentProfileId)
     }
 
@@ -1320,16 +1332,26 @@ final class AppViewModel {
     }
 
     private func copyToPasteboard(_ text: String, logMessage: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        writeToPasteboard(text)
+        flashCopyFeedback("已复制")
         logStore.append(raw: logMessage, level: .info, profileId: currentProfileId)
     }
 
     func copyLogsToPasteboard() {
         let text = logStore.exportText(redacted: settings.redactLogsOnCopy)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        writeToPasteboard(text)
+        flashCopyFeedback("已复制")
         logStore.append(raw: "已复制日志（\(settings.redactLogsOnCopy ? "脱敏" : "未脱敏——包含主机与用户名")）", level: .info)
+    }
+
+    private func flashCopyFeedback(_ message: String) {
+        copyFeedbackTask?.cancel()
+        copyFeedbackMessage = message
+        copyFeedbackTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            guard !Task.isCancelled else { return }
+            self?.copyFeedbackMessage = nil
+        }
     }
 
     /// 诊断包导出：环境 + 各服务器状态 + 会话日志 + 磁盘日志末段，一律导出级脱敏；
@@ -1596,6 +1618,8 @@ final class AppViewModel {
             clearHostKeyPrompt(profileID: pending)
         }
         conflicts.reset()
+        copyFeedbackTask?.cancel()
+        copyFeedbackTask = nil
         powerAssertion?.release()
         systemServices?.stopObserving()
         tunnel.terminateAllSessions()

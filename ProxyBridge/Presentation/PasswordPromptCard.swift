@@ -28,10 +28,10 @@ struct PasswordPromptCard: View {
                     .toggleStyle(.checkbox)
                     .font(.footnote)
                 HStack(spacing: 8) {
-                    SecureField("SSH 密码", text: $passwordInput)
+                    SecureField(L10n.t("SSH 密码"), text: $passwordInput)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit(submit)
-                    Button("提交", action: submit)
+                    Button(L10n.t("提交"), action: submit)
                         .buttonStyle(.borderedProminent)
                         .disabled(passwordInput.isEmpty)
                     Button(L10n.t("取消"), role: .destructive) {

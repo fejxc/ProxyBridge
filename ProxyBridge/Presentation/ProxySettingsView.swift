@@ -36,7 +36,7 @@ struct ProxySettingsView: View {
                 GroupBox(L10n.t("限制与说明")) {
                     VStack(alignment: .leading, spacing: 8) {
                         ForEach(model.detection.limitations, id: \.self) { limit in
-                            Label(limit, systemImage: "exclamationmark.circle")
+                            Label(L10n.t(limit), systemImage: "exclamationmark.circle")
                                 .font(.subheadline)
                                 .foregroundStyle(Palette.orange)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -186,7 +186,7 @@ struct ProxySettingsView: View {
             }
             MonoText(text: candidate.endpoint.displayEndpoint, size: 11.5)
                 .foregroundStyle(Palette.muted)
-            Text(L10n.t("来源：") + candidate.endpoint.origin.displayName)
+            Text(L10n.t("来源：") + L10n.t(candidate.endpoint.origin.displayName))
                 .font(.footnote)
                 .foregroundStyle(Palette.muted.opacity(0.9))
             if let note = candidate.note {
@@ -222,7 +222,7 @@ struct ProxySettingsView: View {
         VStack(alignment: .leading, spacing: 14) {
             // 外层已是 GroupBox 分组，表单行不再套第二层容器（避免双重装箱）
             VStack(spacing: 14) {
-                FormRow(label: "代理地址", help: "MVP 仅支持本机回环地址") {
+                FormRow(label: "代理地址", help: "出于安全考虑，仅支持本机回环地址") {
                     TextField("127.0.0.1", text: $manualHost)
                         .textFieldStyle(.roundedBorder)
                         .frame(minWidth: 180)
@@ -245,7 +245,7 @@ struct ProxySettingsView: View {
             if !manualErrors.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
                     ForEach(manualErrors, id: \.self) { err in
-                        Label(err, systemImage: "xmark.circle.fill")
+                        Label(L10n.t(err), systemImage: "xmark.circle.fill")
                             .font(.subheadline)
                             .foregroundStyle(Palette.red)
                     }

@@ -63,7 +63,7 @@ struct LogsView: View {
                 Picker(L10n.t("级别"), selection: $levelFilter) {
                     Text(L10n.t("全部级别")).tag(LogLevel?.none)
                     ForEach(LogLevel.allCases, id: \.self) { level in
-                        Text(level.displayName).tag(LogLevel?.some(level))
+                        Text(L10n.t(level.displayName)).tag(LogLevel?.some(level))
                     }
                 }
                 .frame(minWidth: 120)
@@ -102,6 +102,9 @@ struct LogsView: View {
 
             // 第二行：操作按钮右对齐。四个按钮挤进筛选行会溢出窗口右缘（1.10.x 实况）。
             HStack(spacing: 10) {
+                if let feedback = model.copyFeedbackMessage {
+                    CopyFeedbackPill(text: feedback)
+                }
                 Spacer(minLength: 0)
 
                 Button {
@@ -110,23 +113,23 @@ struct LogsView: View {
                     Label(model.settings.redactLogsOnCopy ? L10n.t("复制脱敏日志") : L10n.t("复制未脱敏日志"),
                           systemImage: "doc.on.doc")
                 }
-                .help(model.settings.redactLogsOnCopy
+                .help(L10n.t(model.settings.redactLogsOnCopy
                       ? "复制时遮挡 IP / 用户@主机 / 密钥路径 / 凭据"
-                      : "当前设置：复制时不脱敏（包含主机与用户名），可在通用设置中开启")
+                      : "当前设置：复制时不脱敏（包含主机与用户名），可在通用设置中开启"))
 
                 Button {
                     model.revealLogFile()
                 } label: {
                     Label(L10n.t("定位日志文件"), systemImage: "folder.magnifier")
                 }
-                .help("在 Finder 中打开 ~/Library/Logs/ProxyBridge/app.log；完整历史记录在磁盘上，重启不丢失")
+                .help(L10n.t("在 Finder 中打开 ~/Library/Logs/ProxyBridge/app.log；完整历史记录在磁盘上，重启不丢失"))
 
                 Button {
                     model.exportDiagnosticsBundle()
                 } label: {
                     Label(L10n.t("导出诊断包"), systemImage: "stethoscope")
                 }
-                .help("生成脱敏诊断文件（环境、连接状态、会话与磁盘日志末段），可直接附到 GitHub issue")
+                .help(L10n.t("生成脱敏诊断文件（环境、连接状态、会话与磁盘日志末段），可直接附到 GitHub issue"))
 
                 Button(role: .destructive) {
                     model.logStore.removeAll()
@@ -197,7 +200,7 @@ struct LogsView: View {
                 }
             }
             Spacer(minLength: 0)
-            Text(entry.level.displayName)
+            Text(L10n.t(entry.level.displayName))
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(levelColor(entry.level))
             if collapsible {

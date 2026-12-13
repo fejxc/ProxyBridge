@@ -144,10 +144,12 @@ extension SmokeMain {
         // F08b 1.10.0 新键英文翻译（共享组件内嵌 L10n 后的覆盖面抽检）
         L10n.apply(.english)
         let enNew = ["自动修复": "Auto-repair", "三步连上第一台服务器": "Connect your first server in three steps",
-                     "SSH 主机": "SSH host", "确定删除服务器「": "Delete server “", "概览": "Overview"]
+                     "SSH 主机": "SSH host", "确定删除服务器「": "Delete server “", "概览": "Overview",
+                     "跟随系统": "System", "已保存": "Saved", "还原修改": "Revert changes", "已复制": "Copied",
+                     "未保存": "Unsaved", "出于安全考虑，仅支持本机回环地址": "Loopback addresses only for security"]
             .allSatisfy { L10n.t($0.key) == $0.value }
         L10n.apply(.chinese)
-        check("F08b", "L10n：1.10.0 新增静态文案英文查表覆盖", enNew)
+        check("F08b", "L10n：1.10.0+ 新增静态文案英文查表覆盖", enNew)
 
         // F09 安装指引：不含危险命令，含主流包管理器（HTTP 入口零远端依赖，curl 是唯一远端依赖）
         let curlHint = RemoteCommandTemplate.installHintCommands(component: .curl)
@@ -229,8 +231,43 @@ extension SmokeMain {
                                          probeTargetURL: "https://api.anthropic.com")
         let probeArgs = RemoteProbeCommand.arguments(profile: probeProfile, remotePort: 7890, protocol: .http,
                                                      urlString: probeProfile.probeTargetURL ?? CurlProxyProbe.verificationURL)
+        // F22b 自定义业务目标进入远端探测命令
         check("F22b", "自定义业务目标进入远端探测命令",
               probeArgs.last?.contains("api.anthropic.com") == true)
+
+        // F23 P0/P1 草稿多服务器切换保留 + 还原 + 复制瞬时反馈
+        let draftDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ProxyBridgeSmokeDraft-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: draftDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: draftDir) }
+        let draftModel = AppViewModel(
+            profileStore: ProfileRepository(directoryURL: draftDir),
+            settingsStore: AppSettingsStore(directoryURL: draftDir),
+            tunnel: FeatureTunnelSpy(), proxyDetector: MockProxyDetector(),
+            logStore: LogStore(), secrets: InMemoryPasswordStore()
+        )
+        L10n.apply(.chinese)
+        let pa = ServerProfile(name: "A", host: "10.0.0.1", sshPort: 22, username: "u1", remotePort: 17891)
+        let pb = ServerProfile(name: "B", host: "10.0.0.2", sshPort: 22, username: "u2", remotePort: 17892)
+        draftModel.saveDraftProfile(pa)
+        draftModel.saveDraftProfile(pb)
+        draftModel.selectProfile(pa.id)
+        draftModel.reloadEditorDraftFromCurrent()
+        var modifiedA = draftModel.editorDraft
+        modifiedA?.host = "10.9.9.9"
+        draftModel.editorDraft = modifiedA
+        draftModel.selectProfile(pb.id)
+        let switchedToB = draftModel.editorDraft?.id == pb.id && draftModel.hasPendingDraft(for: pa.id)
+        draftModel.selectProfile(pa.id)
+        let restoredDraftA = draftModel.editorDraft?.host == "10.9.9.9"
+        draftModel.revertDraft()
+        let revertedA = draftModel.editorDraft?.host == pa.host && !draftModel.hasPendingDraft(for: pa.id)
+        var copiedCommands: [String] = []
+        draftModel.writeToPasteboard = { copiedCommands.append($0) }
+        draftModel.copyRemoteCommandToPasteboard()
+        let gotCopyFeedback = draftModel.copyFeedbackMessage == "已复制" && copiedCommands.count == 1
+        check("F23", "多服务器草稿独立保留、切换、还原与复制反馈",
+              switchedToB && restoredDraftA && revertedA && gotCopyFeedback)
     }
 
     @MainActor

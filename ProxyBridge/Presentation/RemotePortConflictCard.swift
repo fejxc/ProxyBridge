@@ -50,7 +50,7 @@ struct RemotePortConflictCard: View {
             }
         }
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("远端端口冲突诊断")
+        .accessibilityLabel(L10n.t("远端端口冲突诊断"))
     }
 
     @ViewBuilder
