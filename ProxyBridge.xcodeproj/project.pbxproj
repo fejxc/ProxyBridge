@@ -19,6 +19,7 @@
 		51A30000000000000000000B /* RemoteCommandTemplate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000000B /* RemoteCommandTemplate.swift */; };
 		51A30000000000000000000C /* TunnelService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000000C /* TunnelService.swift */; };
 		51A30000000000000000000D /* AppViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000000D /* AppViewModel.swift */; };
+		51A30000000000000000AB00 /* AppViewModelStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000AB00 /* AppViewModelStatus.swift */; };
 		51A30000000000000000000E /* DesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000000E /* DesignSystem.swift */; };
 		51A30000000000000000000F /* GeneralSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000000F /* GeneralSettingsView.swift */; };
 		51A300000000000000000010 /* LogsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A200000000000000000010 /* LogsView.swift */; };
@@ -78,6 +79,8 @@
 		51A300000000000000000037 /* UpdateCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A200000000000000000037 /* UpdateCoordinator.swift */; };
 		51A300000000000000000038 /* ProfileManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A200000000000000000038 /* ProfileManager.swift */; };
 		51A300000000000000000039 /* ConflictRemediationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A200000000000000000039 /* ConflictRemediationCoordinator.swift */; };
+		51A30000000000000000AB02 /* ConnectionNotificationScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000AB02 /* ConnectionNotificationScheduler.swift */; };
+		51A30000000000000000AB01 /* HostKeyPromptCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000AB01 /* HostKeyPromptCoordinator.swift */; };
 		51A30000000000000000003A /* SSHAskpassCredential.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000003A /* SSHAskpassCredential.swift */; };
 		51A30000000000000000003B /* HTTPEntryRelay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000003B /* HTTPEntryRelay.swift */; };
 		51A30000000000000000003C /* OverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A20000000000000000003C /* OverviewView.swift */; };
@@ -100,6 +103,8 @@
 		51A200000000000000000037 /* UpdateCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateCoordinator.swift; sourceTree = "<group>"; };
 		51A200000000000000000038 /* ProfileManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileManager.swift; sourceTree = "<group>"; };
 		51A200000000000000000039 /* ConflictRemediationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConflictRemediationCoordinator.swift; sourceTree = "<group>"; };
+		51A20000000000000000AB02 /* ConnectionNotificationScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionNotificationScheduler.swift; sourceTree = "<group>"; };
+		51A20000000000000000AB01 /* HostKeyPromptCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HostKeyPromptCoordinator.swift; sourceTree = "<group>"; };
 		51A20000000000000000003A /* SSHAskpassCredential.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHAskpassCredential.swift; sourceTree = "<group>"; };
 		51A20000000000000000003B /* HTTPEntryRelay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HTTPEntryRelay.swift; sourceTree = "<group>"; };
 		51A20000000000000000003C /* OverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OverviewView.swift; sourceTree = "<group>"; };
@@ -116,6 +121,7 @@
 		51A20000000000000000000B /* RemoteCommandTemplate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteCommandTemplate.swift; sourceTree = "<group>"; };
 		51A20000000000000000000C /* TunnelService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelService.swift; sourceTree = "<group>"; };
 		51A20000000000000000000D /* AppViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModel.swift; sourceTree = "<group>"; };
+		51A20000000000000000AB00 /* AppViewModelStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppViewModelStatus.swift; sourceTree = "<group>"; };
 		51A20000000000000000000E /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		51A20000000000000000000F /* GeneralSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneralSettingsView.swift; sourceTree = "<group>"; };
 		51A200000000000000000010 /* LogsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogsView.swift; sourceTree = "<group>"; };
@@ -293,6 +299,8 @@
 				51A200000000000000000037 /* UpdateCoordinator.swift */,
 				51A200000000000000000038 /* ProfileManager.swift */,
 				51A200000000000000000039 /* ConflictRemediationCoordinator.swift */,
+				51A20000000000000000AB02 /* ConnectionNotificationScheduler.swift */,
+				51A20000000000000000AB01 /* HostKeyPromptCoordinator.swift */,
 				51A20000000000000000003A /* SSHAskpassCredential.swift */,
 				51A20000000000000000003B /* HTTPEntryRelay.swift */,
 			);
@@ -303,6 +311,7 @@
 			isa = PBXGroup;
 			children = (
 				51A20000000000000000000D /* AppViewModel.swift */,
+				51A20000000000000000AB00 /* AppViewModelStatus.swift */,
 				51A20000000000000000000E /* DesignSystem.swift */,
 				51A20000000000000000001F /* PasswordPromptCard.swift */,
 				51A20000000000000000000F /* GeneralSettingsView.swift */,
@@ -482,6 +491,7 @@
 				51A30000000000000000001D /* SSHTunnelCoordinator.swift in Sources */,
 				51A30000000000000000001E /* KeychainStore.swift in Sources */,
 				51A30000000000000000000D /* AppViewModel.swift in Sources */,
+				51A30000000000000000AB00 /* AppViewModelStatus.swift in Sources */,
 				51A30000000000000000000E /* DesignSystem.swift in Sources */,
 				51A30000000000000000001F /* PasswordPromptCard.swift in Sources */,
 				51A30000000000000000000F /* GeneralSettingsView.swift in Sources */,
@@ -502,6 +512,8 @@
 				51A300000000000000000037 /* UpdateCoordinator.swift in Sources */,
 				51A300000000000000000038 /* ProfileManager.swift in Sources */,
 				51A300000000000000000039 /* ConflictRemediationCoordinator.swift in Sources */,
+				51A30000000000000000AB02 /* ConnectionNotificationScheduler.swift in Sources */,
+				51A30000000000000000AB01 /* HostKeyPromptCoordinator.swift in Sources */,
 				51A30000000000000000003A /* SSHAskpassCredential.swift in Sources */,
 				51A30000000000000000003B /* HTTPEntryRelay.swift in Sources */,
 				51A300000000000000000012 /* ProxySettingsView.swift in Sources */,

@@ -429,6 +429,33 @@ extension SmokeMain {
         startupSpy.emit(failure)
         try? await Task.sleep(nanoseconds: 30_000_000)
         check("D23", "关闭通知后不发送并清理原提醒", system.notifications.isEmpty)
+        let trust = RuntimeHostKeyTrust()
+        let prompt = HostKeyPromptCoordinator(service: trust, logStore: model.logStore)
+        var unknown = TunnelSnapshot.idle(ordinary.id)
+        unknown.phase = .authRequired
+        unknown.hostKeyNeedsTrust = true
+        prompt.observe(unknown)
+        prompt.scan(ordinary)
+        let fetched = await waitSmokeUntil { prompt.state == .fetched(trust.records) }
+        var edited = ordinary
+        edited.sshPort = ordinary.sshPort == 22 ? 2222 : 22
+        check("D23a", "修改端口后禁止使用旧指纹", fetched && !prompt.confirm(edited) && trust.writes == 0)
+        prompt.scan(ordinary)
+        prompt.dismiss()
+        prompt.observe(unknown)
+        await Task.yield()
+        check("D23b", "取消扫描后旧结果不能覆盖同一服务器的新提示", prompt.state == .idle && trust.writes == 0)
+        prompt.scan(ordinary)
+        let rescanned = await waitSmokeUntil { prompt.state == .fetched(trust.records) }
+        check("D23c", "重新扫描后仅允许确认一次", rescanned && prompt.confirm(ordinary) && !prompt.confirm(ordinary) && trust.writes == 1)
         model.shutdown()
     }
+}
+
+@MainActor
+private final class RuntimeHostKeyTrust: HostKeyTrustProviding {
+    let records = [HostKeyRecord(hostField: "test.invalid", keyType: "ssh-ed25519", keyBlob: "AAAA", fingerprint: "SHA256:test")]
+    var writes = 0
+    func scan(host: String, port: Int) async -> [HostKeyRecord] { records }
+    func trust(_ records: [HostKeyRecord]) -> Bool { writes += 1; return true }
 }

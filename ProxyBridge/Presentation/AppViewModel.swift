@@ -38,8 +38,8 @@ final class AppViewModel {
     /// 按 profile 持久化的流量累计（仅静态 Relay 真值；见 TrafficTotalsStore）。
     let trafficTotals: TrafficTotalsStore
     let secrets: any PasswordStoring
-    /// 主机指纹信任（TOFU）：nil = 功能不可用（测试环境）。
-    private let hostKeyTrust: (any HostKeyTrustProviding)?
+    private let hostKeys: HostKeyPromptCoordinator
+    private let notifications: ConnectionNotificationScheduler
     /// 更新流（检查 + 提醒 + 应用内安装）：逻辑自治，见 UpdateCoordinator。
     let updates: UpdateCoordinator
     /// 防「空闲休眠」电源断言：nil = 功能不可用。
@@ -111,17 +111,9 @@ final class AppViewModel {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    // MARK: - 主机指纹引导（P0：首次连接免终端）
-    /// 等待用户核对主机指纹的 profile（nil = 无）。
-    private(set) var pendingHostKeyProfileId: UUID?
-    /// 指纹扫描进度/结果（配合 pendingHostKeyProfileId 展示）。
-    enum HostKeyScanState: Equatable {
-        case idle
-        case scanning
-        case fetched([HostKeyRecord])
-        case failed(String)
-    }
-    private(set) var hostKeyScan: HostKeyScanState = .idle
+    typealias HostKeyScanState = HostKeyPromptCoordinator.ScanState
+    var pendingHostKeyProfileId: UUID? { hostKeys.pendingID }
+    var hostKeyScan: HostKeyScanState { hostKeys.state }
 
     // MARK: - 更新流 facade（实现在 UpdateCoordinator；同名转发保持视图/测试访问路径不变）
 
@@ -164,8 +156,6 @@ final class AppViewModel {
         var lastHealthyCheckLogAt: Date?                 // 成功健康检查日志节流
         var reconnectHintShown = false                   // 「未开自动重连」失败提示一次
         var upgradeHintShown = false                     // 未记住密码不自动回升提示一次
-        var notificationGeneration: UUID?                // 连接异常通知代际（防旧任务抹掉新登记）
-        var notificationTask: Task<Void, Never>?
     }
     private var profileStates: [UUID: ProfileRuntimeState] = [:]
 
@@ -189,7 +179,6 @@ final class AppViewModel {
     var degradedNotificationDelaySeconds: Double = 60
     private var pendingStartupProfiles: Set<UUID> = []
     private var loginErrorMessage: String?
-    private var notificationPolicy = ConnectionNotificationPolicy()
     /// 上次因本地验证失败触发主动重扫的时间（代理波动场景闭环）。
     private var lastFailureRescanAt: Date?
     /// 上一次观测到的代理出口 IP（节点切换指纹比对）。
@@ -233,7 +222,8 @@ final class AppViewModel {
         self.upstreamSecrets = upstreamSecrets
         self.trafficTotals = trafficTotals ?? TrafficTotalsStore()
         self.systemServices = systemServices
-        self.hostKeyTrust = hostKeyTrust
+        self.hostKeys = HostKeyPromptCoordinator(service: hostKeyTrust, logStore: logStore)
+        self.notifications = ConnectionNotificationScheduler(services: systemServices, logStore: logStore)
         self.profileManager = ProfileManager(profileStore: profileStore, logStore: logStore)
         self.updates = UpdateCoordinator(
             updateChecker: updateChecker,
@@ -563,58 +553,18 @@ final class AppViewModel {
         pendingHostKeyProfileId.flatMap { id in profiles.first { $0.id == id }?.name }
     }
 
-    /// 用户点「获取并核对指纹」：ssh-keyscan 拉取远端公钥与 SHA256 指纹。
     func requestHostKeyScan() {
-        guard let id = pendingHostKeyProfileId,
-              let profile = profiles.first(where: { $0.id == id }) else { return }
-        guard let hostKeyTrust else {
-            hostKeyScan = .failed("当前构建未装配指纹扫描服务")
-            return
-        }
-        hostKeyScan = .scanning
-        logStore.append(raw: "正在获取「\(profile.name)」的主机指纹（ssh-keyscan \(profile.host):\(profile.sshPort)）", level: .info, profileId: id)
-        Task { @MainActor [weak self, hostKeyTrust] in
-            let records = await hostKeyTrust.scan(host: profile.host, port: profile.sshPort)
-            guard let self, self.pendingHostKeyProfileId == id else { return }
-            if records.isEmpty {
-                self.hostKeyScan = .failed("未获取到主机公钥：网络不可达、SSH 端口未开放或主机名错误")
-                self.logStore.append(raw: "主机指纹获取失败（无返回）", level: .error, profileId: id)
-            } else {
-                self.hostKeyScan = .fetched(records)
-            }
-        }
+        guard let id = hostKeys.pendingID, let profile = profileManager.profile(id: id) else { return }
+        hostKeys.scan(profile)
     }
 
-    /// 用户确认指纹无误：写入 known_hosts 并自动重连。
     func confirmHostKeyAndReconnect() {
-        guard let id = pendingHostKeyProfileId,
-              let profile = profiles.first(where: { $0.id == id }),
-              case .fetched(let records) = hostKeyScan else { return }
-        guard hostKeyTrust?.trust(records) == true else {
-            hostKeyScan = .failed("写入 known_hosts 失败：请检查 ~/.ssh 目录与文件权限")
-            return
-        }
-        logStore.append(
-            raw: "已信任「\(profile.name)」的主机指纹（写入 \(records.count) 条公钥），自动重连",
-            level: .success, profileId: id
-        )
-        clearHostKeyPrompt(profileID: id)
+        guard let id = hostKeys.pendingID, let profile = profileManager.profile(id: id),
+              hostKeys.confirm(profile) else { return }
         connect(profile: profile)
     }
 
-    /// 用户放弃：保持 authRequired 终态（不自动重试，语义与取消密码输入一致）。
-    func dismissHostKeyPrompt() {
-        guard let id = pendingHostKeyProfileId else { return }
-        logStore.append(raw: "已跳过主机指纹确认；可稍后在终端 ssh 一次或重新连接再试", level: .info, profileId: id)
-        clearHostKeyPrompt(profileID: id)
-    }
-
-    private func clearHostKeyPrompt(profileID: UUID) {
-        if pendingHostKeyProfileId == profileID {
-            pendingHostKeyProfileId = nil
-            hostKeyScan = .idle
-        }
-    }
+    func dismissHostKeyPrompt() { hostKeys.dismiss() }
 
     // MARK: - 更新流（实现见 UpdateCoordinator）
 
@@ -647,75 +597,6 @@ final class AppViewModel {
         }
     }
 
-    // MARK: - 派生状态
-
-    var currentProfile: ServerProfile? {
-        profiles.first { $0.id == currentProfileId }
-    }
-
-    var currentSnapshot: TunnelSnapshot {
-        guard let id = currentProfileId, let snap = snapshots[id] else {
-            return TunnelSnapshot(profileId: UUID(), phase: .idle, localProxyVerified: nil,
-                                  sshProcessRunning: false, remoteProbeVerified: nil,
-                                  lastRemoteProbeAt: nil, humanReadableDetail: "未配置服务器")
-        }
-        return snap
-    }
-
-    /// 菜单栏面板主状态（无配置时给出引导文案）。
-    var overallPresentation: StatusPresentation {
-        if profiles.isEmpty {
-            return StatusPresentation(title: L10n.t("未配置"), detail: L10n.t("打开设置添加第一台服务器"), tone: .gray)
-        }
-        return TunnelStatusPresentation.overall(for: currentSnapshot)
-    }
-
-    var healthTriad: (local: HealthCheckDisplay, ssh: HealthCheckDisplay, remote: HealthCheckDisplay) {
-        TunnelStatusPresentation.healthTriad(for: currentSnapshot)
-    }
-
-    /// 当前是否按动态 SOCKS5 语义展示：快照生效模式优先，未生效时看配置意图。
-    /// 面板与概览页共用，避免两处对「动态 / 静态」的判断分叉。
-    var displaysDynamicMode: Bool {
-        if currentSnapshot.effectiveMode == .reverseDynamic { return true }
-        if currentSnapshot.effectiveMode == .staticForward { return false }
-        return currentProfile?.connectionMode == .reverseDynamic
-    }
-
-    /// 健康检查行装配：标题即 UI 行标题，摘要折叠与展开行共用同一份数据。
-    /// 顺序固定：本地(Mac 出口) / SSH 隧道 / 远端(/HTTP 兼容入口)。
-    var healthCheckRows: [(title: String, display: HealthCheckDisplay)] {
-        let triad = healthTriad
-        let dynamic = displaysDynamicMode
-        var rows = [
-            (title: dynamic ? L10n.t("Mac 网络出口") : L10n.t("本地代理"), display: triad.local),
-            (title: L10n.t("SSH 隧道"), display: triad.ssh),
-            (title: dynamic ? L10n.t("远端 SOCKS5") : L10n.t("远端代理"), display: triad.remote)
-        ]
-        if dynamic, currentProfile?.httpAdapterEnabled == true {
-            rows.append((title: L10n.t("HTTP 兼容入口"), display: httpAdapterHealthDisplay))
-        }
-        return rows
-    }
-
-    /// 健康摘要行：全过折叠为一行；unknown 如实计数；失败置位展开并点名。
-    var healthSummary: HealthSummaryPresentation {
-        TunnelStatusPresentation.healthSummary(
-            checks: healthCheckRows,
-            lastVerifiedAt: currentSnapshot.lastRemoteProbeAt
-        )
-    }
-
-    /// HTTP 兼容入口的健康三态（快照 idle 时视为尚未开始）。
-    var httpAdapterHealthDisplay: HealthCheckDisplay {
-        if currentSnapshot.phase == .idle { return .unknown }
-        switch currentSnapshot.httpAdapterStatus {
-        case .verified: return .ok
-        case .unavailable: return .failed
-        case .notRequested, .checking, .running: return .unknown
-        }
-    }
-
     // MARK: 接入助手（1.11.0）
 
     /// 工具接入命令（git/npm/pip/docker）可用的 HTTP 形式入口与其验证状态。
@@ -736,163 +617,6 @@ final class AppViewModel {
         let proto = endpoint?.protocol ?? profile.preferredProtocol
         guard proto != .socks5 else { return nil }
         return (profile.remotePort, snapshot?.remoteProbeVerified)
-    }
-
-    /// 健康行详情文案：菜单栏展开行与概览页共用。index 与 healthCheckRows 顺序一致。
-    func healthRowDetail(index: Int, display: HealthCheckDisplay) -> String {
-        switch index {
-        case 0: return localHealthDetail(display)
-        case 1: return sshHealthDetail(display)
-        case 2: return remoteHealthDetail(display)
-        default: return httpAdapterHealthDetail
-        }
-    }
-
-    private func localHealthDetail(_ display: HealthCheckDisplay) -> String {
-        if displaysDynamicMode {
-            switch display {
-            case .ok: return L10n.t("经远端 SOCKS5 请求验证 Mac 当前网络出站；Clash 节点尚未确认")
-            case .unknown: return L10n.t("尚未通过远端请求验证 Mac 出站")
-            case .failed: return L10n.t("经 SSH 反向 SOCKS5 的公网请求失败")
-            }
-        }
-        switch display {
-        case .ok: return L10n.t("本地代理已通过协议验证")
-        case .unknown: return L10n.t("尚未验证本地代理可用性")
-        case .failed: return L10n.t("本地代理验证失败：请确认代理已启动或改用手动配置")
-        }
-    }
-
-    private func sshHealthDetail(_ display: HealthCheckDisplay) -> String {
-        switch display {
-        case .ok:
-            return L10n.t("隧道运行中")
-        case .unknown: return L10n.t("正在建立 SSH 连接…")
-        case .failed: return currentSnapshot.phase == .authRequired
-            ? L10n.t("需要核对服务器指纹或 SSH 身份验证")
-            : L10n.t("SSH 未连接")
-        }
-    }
-
-    /// 当前远端验证实际使用的目标 host（业务目标或默认 api.openai.com）。
-    private var probeTargetHost: String {
-        if let raw = currentProfile?.probeTargetURL,
-           let url = URL(string: raw), let host = url.host {
-            return host
-        }
-        return "api.openai.com"
-    }
-
-    private func remoteHealthDetail(_ display: HealthCheckDisplay) -> String {
-        switch display {
-        case .ok:
-            let suffix = L10n.t("（仅代表该目标可达）")
-            return displaysDynamicMode
-                ? L10n.t("Linux SOCKS5 已通过远端 HTTPS 请求验证") + " → \(probeTargetHost)" + suffix
-                : L10n.t("远端代理端到端验证通过") + " → \(probeTargetHost)" + suffix
-        case .unknown: return displaysDynamicMode ? L10n.t("Linux SOCKS5 尚未验证") : L10n.t("远端代理未验证（未验证 ≠ 可用）")
-        case .failed: return L10n.t("远端验证失败，请查看日志定位原因")
-        }
-    }
-
-    private var httpAdapterHealthDetail: String {
-        currentSnapshot.httpAdapterDetail ?? L10n.t("等待 SOCKS5 验活后检查 HTTP CONNECT 入口")
-    }
-
-    /// 当前应使用的本地代理端点描述（面板「本地代理」行）。
-    var resolvedEndpointDescription: String {
-        guard let profile = currentProfile else { return "—" }
-        if profile.connectionMode == .reverseDynamic {
-            return L10n.t("动态 SOCKS5 · 不需要本地代理端口")
-        }
-        return EndpointResolver.describe(
-            EndpointResolver.resolve(profile: profile, detection: detection),
-            preferred: profile.preferredProtocol
-        )
-    }
-
-    // MARK: - 多台活跃会话聚合（1.11.0）
-
-    /// 多台活跃会话的聚合呈现：菜单栏图标与面板「其他在连」摘要行的单源。
-    /// tone 复用 TunnelStatusPresentation.overall 的单台映射，不另立映射表。
-    struct ActiveSessionDigest: Equatable {
-        struct Item: Equatable, Identifiable {
-            let id: UUID
-            let name: String
-            let tone: StatusTone
-        }
-        /// 活跃会话总数（含当前选中）。
-        let activeCount: Int
-        /// 除当前选中外的活跃会话（面板摘要行用），按 profile 列表序。
-        let others: [Item]
-        /// 全部活跃会话中注意度最高的 tone；活跃不足 2 台时为 nil（保持单台呈现不变）。
-        let worstTone: StatusTone?
-        /// 注意度最高的会话（无障碍标题用）。
-        let worstItem: Item?
-    }
-
-    /// 活跃会话聚合：多台并行连接时，未选中服务器的故障也必须反映到菜单栏图标。
-    /// 单台/零台活跃时 worstTone 为 nil，图标与无障碍标题维持既有单台行为。
-    var activeSessionDigest: ActiveSessionDigest {
-        let active = profiles.filter { tunnel.isActive(profileID: $0.id) }
-        guard active.count >= 2 else {
-            return ActiveSessionDigest(activeCount: active.count, others: [], worstTone: nil, worstItem: nil)
-        }
-        let items = active.map { profile in
-            ActiveSessionDigest.Item(
-                id: profile.id,
-                name: profile.name,
-                tone: TunnelStatusPresentation.overall(for: snapshots[profile.id] ?? TunnelSnapshot.idle(profile.id)).tone
-            )
-        }
-        let worst = items.max { AppViewModel.toneAttentionRank($0.tone) < AppViewModel.toneAttentionRank($1.tone) }
-        return ActiveSessionDigest(
-            activeCount: items.count,
-            others: items.filter { $0.id != currentProfileId },
-            worstTone: worst?.tone,
-            worstItem: worst
-        )
-    }
-
-    /// 图标聚合的注意度序（低 → 高）：red 最需要注意；gray 不应出现在活跃会话，防御性排最低。
-    static let toneAttentionOrder: [StatusTone] = [.gray, .green, .blue, .orange, .red]
-    static func toneAttentionRank(_ tone: StatusTone) -> Int {
-        toneAttentionOrder.firstIndex(of: tone) ?? 0
-    }
-
-    /// 菜单栏图标（SF Symbol，按色调区分）。多台活跃时取聚合最差 tone。
-    var menuBarSymbolName: String {
-        switch activeSessionDigest.worstTone ?? overallPresentation.tone {
-        case .gray: return "arrow.left.arrow.right"
-        case .blue: return "arrow.left.arrow.right.circle"
-        case .green: return "arrow.left.arrow.right.circle.fill"
-        case .orange: return "exclamationmark.arrow.circlepath"
-        case .red: return "exclamationmark.triangle"
-        }
-    }
-
-    /// 菜单栏图标无障碍标题：多台活跃时聚合描述，否则单台标题（既有行为）。
-    var menuBarAccessibilityTitle: String {
-        guard let worst = activeSessionDigest.worstItem else { return overallPresentation.title }
-        return String(format: L10n.t("%d 台活跃，最需注意：%@"), activeSessionDigest.activeCount, worst.name)
-    }
-
-    /// 主按钮形态。
-    enum PrimaryAction: Equatable {
-        case connect          // 显示「连接」
-        case disconnect       // 显示「断开连接」
-        case busy(String)     // 禁用 + 转圈
-    }
-
-    var primaryAction: PrimaryAction {
-        switch currentSnapshot.phase {
-        case .idle, .error, .authRequired:
-            return currentProfile == nil ? .busy(L10n.t("未选择服务器")) : .connect
-        case .checking, .connecting, .reconnecting, .disconnecting:
-            return .busy(L10n.t("处理中…"))
-        case .connected, .degraded:
-            return .disconnect
-        }
     }
 
     // MARK: - Profile 操作 facade（实现在 ProfileManager）
@@ -956,12 +680,11 @@ final class AppViewModel {
         trafficTotals.remove(id)
         // 运行期私有状态整对象移除：升级冷却、端点记录、通知任务、提示标记等
         // 全部键由结构保证一次清空（平行字典时代这里先后漏清过八个键）
-        profileStates[id]?.notificationTask?.cancel()
         profileStates[id] = nil
         pendingStartupProfiles.remove(id)
-        notificationPolicy.reset(profileID: id)
+        notifications.reset(id)
         finishPasswordPrompt(profileID: id)
-        clearHostKeyPrompt(profileID: id)
+        hostKeys.clear(id)
         conflicts.dropIfProfileRemoved(id)
     }
 
@@ -1196,11 +919,7 @@ final class AppViewModel {
         tunnel.updateRuntimeSettings(settings)
         updateKeepAwakeAssertion()
         if !settings.showNotifications {
-            for id in profileStates.keys {
-                profileStates[id]?.notificationTask?.cancel()
-                profileStates[id]?.notificationTask = nil
-                profileStates[id]?.notificationGeneration = nil
-            }
+            notifications.cancelAll()
             systemServices?.clearNotifications()
         }
         do {
@@ -1452,7 +1171,18 @@ final class AppViewModel {
     private func applySnapshot(_ snap: TunnelSnapshot) {
         let previous = snapshots[snap.profileId]
         snapshots[snap.profileId] = snap
-        considerNotification(snap)
+        notifications.consider(snap, enabled: settings.showNotifications, delay: degradedNotificationDelaySeconds) { [weak self] in
+            self?.snapshots[snap.profileId]?.phase
+        }
+        updateSessionState(snap)
+        updateRecovery(snap)
+        hostKeys.observe(snap)
+        updateReconnectHint(snap)
+        updateKeepAwakeAssertion()
+        logTransition(snap, previous: previous)
+    }
+
+    private func updateSessionState(_ snap: TunnelSnapshot) {
         if [.idle, .error, .authRequired].contains(snap.phase) {
             finishPasswordPrompt(profileID: snap.profileId)
         }
@@ -1463,6 +1193,17 @@ final class AppViewModel {
         if snap.sshProcessRunning, let active = snap.activeLocalEndpoint {
             profileStates[snap.profileId, default: .init()].connectionEndpoint = active
         }
+        // 会话时长（动态模式流量不可用时的诚实展示）
+        if snap.sshProcessRunning, [.connected, .degraded].contains(snap.phase) {
+            if profileStates[snap.profileId]?.connectedSince == nil {
+                profileStates[snap.profileId, default: .init()].connectedSince = Date()
+            }
+        } else {
+            profileStates[snap.profileId]?.connectedSince = nil
+        }
+    }
+
+    private func updateRecovery(_ snap: TunnelSnapshot) {
         if snap.phase == .degraded, snap.localProxyVerified == false, snap.sshProcessRunning {
             scheduleProxyRescanAfterLocalFailure()
         }
@@ -1474,24 +1215,9 @@ final class AppViewModel {
         if snap.phase == .connected {
             conflicts.withdrawIfResolved(profileID: snap.profileId)
         }
-        // 主机指纹引导：置位时登记待确认；离开该 profile 的会话即清除
-        if snap.hostKeyNeedsTrust {
-            if pendingHostKeyProfileId == nil {
-                pendingHostKeyProfileId = snap.profileId
-                hostKeyScan = .idle
-            }
-        } else if pendingHostKeyProfileId == snap.profileId, !snap.hostKeyNeedsTrust,
-                  snap.phase != .authRequired {
-            clearHostKeyPrompt(profileID: snap.profileId)
-        }
-        // 会话时长（动态模式流量不可用时的诚实展示）
-        if snap.sshProcessRunning, [.connected, .degraded].contains(snap.phase) {
-            if profileStates[snap.profileId]?.connectedSince == nil {
-                profileStates[snap.profileId, default: .init()].connectedSince = Date()
-            }
-        } else {
-            profileStates[snap.profileId]?.connectedSince = nil
-        }
+    }
+
+    private func updateReconnectHint(_ snap: TunnelSnapshot) {
         // 失败终态且未开启自动重连：明确指出可开启（每次失败提示一次，成功后复位）
         if snap.phase == .connected {
             profileStates[snap.profileId]?.reconnectHintShown = false
@@ -1506,7 +1232,9 @@ final class AppViewModel {
                 level: .info, profileId: snap.profileId
             )
         }
-        updateKeepAwakeAssertion()
+    }
+
+    private func logTransition(_ snap: TunnelSnapshot, previous: TunnelSnapshot?) {
         guard previous?.phase != snap.phase || previous?.humanReadableDetail != snap.humanReadableDetail else { return }
         // 节流：connected 稳定期间的周期性「检查成功」快照（本地/远端检查交替使 detail
         // 反复变化，曾占日志九成体量）——5 分钟内不重复记录；异常快照不受限。
@@ -1577,69 +1305,19 @@ final class AppViewModel {
         }
     }
 
-    private func considerNotification(_ snapshot: TunnelSnapshot) {
-        let id = snapshot.profileId
-        if snapshot.phase == .idle || snapshot.phase == .connected {
-            profileStates[id]?.notificationTask?.cancel()
-            profileStates[id]?.notificationTask = nil
-            profileStates[id]?.notificationGeneration = nil
-            if snapshot.phase == .idle { notificationPolicy.reset(profileID: id) }
-            return
-        }
-        if snapshot.phase == .error || snapshot.phase == .authRequired {
-            profileStates[id]?.notificationTask?.cancel()
-            profileStates[id]?.notificationTask = nil
-            profileStates[id]?.notificationGeneration = nil
-        }
-        guard settings.showNotifications, let services = systemServices,
-              let message = ConnectionNotificationPolicy.message(for: snapshot.phase),
-              !snapshot.humanReadableDetail.contains("自动重连已关闭"),
-              profileStates[id]?.notificationTask == nil else { return }
-        // max(0,)：延迟是可注入的测试参数，负值转 nanoseconds 会下溢崩溃
-        let delay = max(0, snapshot.phase == .degraded ? degradedNotificationDelaySeconds : 0)
-        let generation = UUID()
-        let task = Task { @MainActor [weak self] in
-            do { try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000)) }
-            catch { return }
-            guard let self, self.profileStates[id]?.notificationGeneration == generation else { return }
-            // defer 只在登记仍是本任务（generation 未被更新任务取代）时清理：
-            // 否则旧任务迟到的 defer 会抹掉新任务的登记，吞掉其通知
-            defer {
-                if self.profileStates[id]?.notificationGeneration == generation {
-                    self.profileStates[id]?.notificationTask = nil
-                    self.profileStates[id]?.notificationGeneration = nil
-                }
-            }
-            guard !Task.isCancelled, self.settings.showNotifications,
-                  let current = self.snapshots[id], current.phase != .idle && current.phase != .connected,
-                  (snapshot.phase != .degraded || current.phase == .degraded) else { return }
-            guard self.notificationPolicy.shouldSend(profileID: id, now: Date()) else { return }
-            do {
-                try await services.postNotification(profileID: id, body: message)
-                // 冷却在发送成功后才记账：发送失败不消耗 300 秒冷却窗口
-                self.notificationPolicy.markSent(profileID: id, now: Date())
-            }
-            catch { self.logStore.append(raw: "发送连接异常通知失败：\(error.localizedDescription)", level: .warning, profileId: id) }
-        }
-        profileStates[id, default: .init()].notificationGeneration = generation
-        profileStates[id]?.notificationTask = task
-    }
-
     /// 退出清理只执行一次：willTerminate 通知与 AppDelegate 回调可能先后到达，
     /// 双份清理不应依赖各子系统「碰巧幂等」的未声明约束。
     private var shutdownCompleted = false
     func shutdown() {
         guard !shutdownCompleted else { return }
         shutdownCompleted = true
-        for id in profileStates.keys {
-            profileStates[id]?.notificationTask?.cancel()
-        }
+        notifications.cancelAll()
         profileStates.removeAll()
         pendingStartupProfiles.removeAll()
         pendingPasswordProfileId = nil
         passwordPromptQueue.removeAll()
         if let pending = pendingHostKeyProfileId {
-            clearHostKeyPrompt(profileID: pending)
+            hostKeys.clear(pending)
         }
         conflicts.reset()
         copyFeedbackTask?.cancel()

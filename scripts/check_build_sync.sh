@@ -59,9 +59,9 @@ if problems:
 print(f"check_build_sync: OK（{len(disk_set)} 个 Swift 文件，pbxproj 与目录一致）")
 PY
 
-# 冒烟测试管线显式点名了 Presentation 下的两个文件（其余视图不进冒烟可执行文件），
+# 冒烟测试管线显式点名了 Presentation 下的文件（其余视图不进冒烟可执行文件），
 # 这些名字被移动或删除时，此处第一时间报错而不是等到 smoke_test 编译失败。
-for f in ProxyBridge/Presentation/AppViewModel.swift ProxyBridge/Presentation/L10n.swift; do
+for f in ProxyBridge/Presentation/AppViewModel.swift ProxyBridge/Presentation/AppViewModelStatus.swift ProxyBridge/Presentation/L10n.swift; do
   [ -f "$f" ] || { echo "check_build_sync: smoke 管线依赖的 $f 不存在"; exit 1; }
 done
 
