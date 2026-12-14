@@ -133,19 +133,7 @@ struct MenuBarView: View {
                     }
                 }
                 // 流量统计仅静态转发模式渲染：动态 SOCKS5 无诚实数据源，不占面板空间。
-                if !model.displaysDynamicMode, let profile = model.currentProfile {
-                    SectionCard {
-                        TrafficStatsView(
-                            session: model.trafficStore.session(for: profile.id),
-                            connected: model.currentSnapshot.sshProcessRunning &&
-                                [.connected, .degraded].contains(model.currentSnapshot.phase),
-                            lifetimeTotal: model.trafficTotals.hasData(for: profile.id)
-                                ? model.trafficTotals.totals(for: profile.id).uploadBytes
-                                    + model.trafficTotals.totals(for: profile.id).downloadBytes
-                                : nil
-                        )
-                    }
-                }
+                TrafficStatsSection(model: model)
             }
         }
     }
@@ -482,7 +470,7 @@ struct MenuBarView: View {
 
     private var actions: some View {
         HStack(spacing: 8) {
-            primaryButton
+            PrimaryActionButton(model: model)
             Button {
                 model.runHealthCheck()
             } label: {
@@ -495,74 +483,9 @@ struct MenuBarView: View {
         }
     }
 
-    @ViewBuilder
-    private var primaryButton: some View {
-        switch model.primaryAction {
-        case .connect:
-            Button {
-                model.connect()
-            } label: {
-                Label(L10n.t("连接服务器"), systemImage: "arrow.up.forward")
-                    .frame(maxWidth: .infinity)
-            }
-            .controlSize(.large)
-            .buttonStyle(.borderedProminent)
-        case .disconnect:
-            Button(role: .destructive) {
-                model.disconnect()
-            } label: {
-                Label(L10n.t("断开连接"), systemImage: "stop.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .controlSize(.large)
-            .buttonStyle(.bordered)
-        case .busy(let text):
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text(text).font(.callout)
-            }
-            .frame(maxWidth: .infinity)
-            .controlSize(.large)
-        }
-    }
-
     private var links: some View {
-        HStack {
-            Menu {
-                Button(L10n.t("完整环境变量示例")) { model.copyRemoteCommandToPasteboard() }
-                if model.remoteSOCKSProbeText() != nil {
-                    Button(L10n.t("SOCKS5 验收 curl")) { model.copyRemoteSOCKSProbeToPasteboard() }
-                }
-                if model.remoteHTTPCompatibilityText() != nil {
-                    Button(L10n.t("HTTP_PROXY + CONNECT 验收")) { model.copyRemoteHTTPCompatibilityToPasteboard() }
-                }
-                if model.remoteToolHTTPEntry != nil {
-                    Section(L10n.t("接入常用工具")) {
-                        ForEach(RemoteCommandTemplate.ToolPreset.allCases) { preset in
-                            Button(L10n.t(preset.menuTitle)) {
-                                model.copyToolPresetToPasteboard(preset)
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label(L10n.t("复制 Linux 命令"), systemImage: "doc.on.doc")
-                    .font(.footnote)
-            }
-            .menuStyle(.borderlessButton)
-            .help(L10n.t("复制 Linux 侧使用命令（环境变量 / git / npm / pip / Docker）；不修改服务器配置"))
-            if let feedback = model.copyFeedbackMessage {
-                CopyFeedbackPill(text: feedback)
-            }
-            Spacer(minLength: 0)
-            Button {
-                openSettingsFront(tab: .logs)
-            } label: {
-                Label(L10n.t("查看日志"), systemImage: "list.bullet.rectangle")
-                    .font(.footnote)
-            }
-            .buttonStyle(.link)
+        RemoteCommandLinksRow(model: model) {
+            openSettingsFront(tab: .logs)
         }
     }
 }

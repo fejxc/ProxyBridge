@@ -293,3 +293,120 @@ struct ServerTitleSwitcher: View {
         return "\(profile.name)（\(TunnelStatusPresentation.overall(for: snap).title)）"
     }
 }
+
+// MARK: - 共享：主操作按钮 / 复制命令菜单 / 流量统计卡
+//
+// 菜单栏面板与概览页共用（此前两处各有一份逐行重复的实现，
+// 任何交互调整都要同步改两处且极易漏）。
+
+extension AppViewModel {
+    /// 当前服务器的流量累计（上传+下载）；无数据返回 nil。
+    /// 菜单栏与概览页的 TrafficStatsView.lifetimeTotal 共用。
+    var currentProfileLifetimeTotalBytes: UInt64? {
+        guard let profile = currentProfile, trafficTotals.hasData(for: profile.id) else { return nil }
+        let totals = trafficTotals.totals(for: profile.id)
+        return totals.uploadBytes + totals.downloadBytes
+    }
+}
+
+/// 主操作按钮：连接 / 断开 / 忙碌占位（菜单栏与概览页共用）。
+struct PrimaryActionButton: View {
+    @Bindable var model: AppViewModel
+
+    var body: some View {
+        switch model.primaryAction {
+        case .connect:
+            Button {
+                model.connect()
+            } label: {
+                Label(L10n.t("连接服务器"), systemImage: "arrow.up.forward")
+                    .frame(maxWidth: .infinity)
+            }
+            .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+        case .disconnect:
+            Button(role: .destructive) {
+                model.disconnect()
+            } label: {
+                Label(L10n.t("断开连接"), systemImage: "stop.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .controlSize(.large)
+            .buttonStyle(.bordered)
+        case .busy(let text):
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(text).font(.callout)
+            }
+            .frame(maxWidth: .infinity)
+            .controlSize(.large)
+        }
+    }
+}
+
+/// 「复制 Linux 命令」菜单 + 复制反馈 + 查看日志入口（菜单栏与概览页共用）。
+/// onOpenLogs：打开日志设置的回调——菜单栏需先激活应用（无 Dock 图标），
+/// 概览页直接打开设置窗口，行为差异由调用方注入。
+struct RemoteCommandLinksRow: View {
+    @Bindable var model: AppViewModel
+    var onOpenLogs: () -> Void
+
+    var body: some View {
+        HStack {
+            Menu {
+                Button(L10n.t("完整环境变量示例")) { model.copyRemoteCommandToPasteboard() }
+                if model.remoteSOCKSProbeText() != nil {
+                    Button(L10n.t("SOCKS5 验收 curl")) { model.copyRemoteSOCKSProbeToPasteboard() }
+                }
+                if model.remoteHTTPCompatibilityText() != nil {
+                    Button(L10n.t("HTTP_PROXY + CONNECT 验收")) { model.copyRemoteHTTPCompatibilityToPasteboard() }
+                }
+                if model.remoteToolHTTPEntry != nil {
+                    Section(L10n.t("接入常用工具")) {
+                        ForEach(RemoteCommandTemplate.ToolPreset.allCases) { preset in
+                            Button(L10n.t(preset.menuTitle)) {
+                                model.copyToolPresetToPasteboard(preset)
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label(L10n.t("复制 Linux 命令"), systemImage: "doc.on.doc")
+                    .font(.footnote)
+            }
+            .menuStyle(.borderlessButton)
+            .help(L10n.t("复制 Linux 侧使用命令（环境变量 / git / npm / pip / Docker）；不修改服务器配置"))
+            if let feedback = model.copyFeedbackMessage {
+                CopyFeedbackPill(text: feedback)
+            }
+            Spacer(minLength: 0)
+            Button {
+                onOpenLogs()
+            } label: {
+                Label(L10n.t("查看日志"), systemImage: "list.bullet.rectangle")
+                    .font(.footnote)
+            }
+            .buttonStyle(.link)
+        }
+    }
+}
+
+/// 流量统计卡：仅静态转发模式渲染（动态 SOCKS5 无诚实数据源）。
+/// 菜单栏面板（内嵌 SectionCard）与概览页（独立卡片）共用。
+struct TrafficStatsSection: View {
+    @Bindable var model: AppViewModel
+
+    var body: some View {
+        if !model.displaysDynamicMode, let profile = model.currentProfile {
+            SectionCard {
+                TrafficStatsView(
+                    session: model.trafficStore.session(for: profile.id),
+                    connected: model.currentSnapshot.sshProcessRunning &&
+                        [.connected, .degraded].contains(model.currentSnapshot.phase),
+                    lifetimeTotal: model.currentProfileLifetimeTotalBytes
+                )
+            }
+        }
+    }
+}
