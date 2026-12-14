@@ -60,6 +60,7 @@ extension SmokeMain {
         jitterRuntime.maximumRetrySeconds = 60
         jitterRuntime.retryJitterOverride = 0.2
         check("D01b", "退避抖动按注入比例放大", jitterRuntime.jitteredRetryDelay(attempt: 3) == 9.6)
+        check("D01e", "正向抖动也不超过重试上限", jitterRuntime.jitteredRetryDelay(attempt: 100) == 60)
         jitterRuntime.retryJitterOverride = -0.2
         check("D01c", "退避抖动按注入比例缩小", jitterRuntime.jitteredRetryDelay(attempt: 3) == 6.4)
         jitterRuntime.retryJitterOverride = nil
@@ -131,22 +132,22 @@ extension SmokeMain {
         // 回归：退避排程在休眠中被取消后，取消路径必须摘除条目；
         // 否则孤儿 Task 让 isActive 永真，唤醒后 scheduleRetry 被守卫拦死、
         // 手动 connect 也被静默拒绝（唤醒永不恢复）。
-        // 关键时序：第二次失败后的退避任务必须「尚在睡眠中」就被休眠取消
-        // （wakeDelay 0.03s < 退避 0.1s，中间只停 5ms）——旧代码下被取消
-        // 的任务走 catch-return 泄漏孤儿条目，唤醒后无法恢复（connections 停在 2）；
-        // 若等退避任务自行执行完再休眠，则测不到取消路径。
+        // 同一次主线程调度中休眠并唤醒，不给取消任务提前执行的机会。
         let (backoffWake, backoffSpy) = make()
         backoffWake.connect(configuration: config)
         backoffSpy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork))
         let firstRetryDone = await waitSmokeUntil { backoffSpy.connections.count == 2 }
         check("D29a", "首次断线退避正常完成重连", firstRetryDone)
-        backoffSpy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork)) // 第二次失败 → 新退避排程（delay 0.1s，任务在睡）
-        try? await Task.sleep(nanoseconds: 5_000_000)
-        backoffWake.prepareForSleep()   // 取消仍在睡眠的退避任务（取消路径须清条目）
-        try? await Task.sleep(nanoseconds: 100_000_000) // 模拟真实休眠：给孤儿任务醒来的机会
+        let lost = snapshot(.error, detail: "网络不可达", kind: .transientNetwork)
+        backoffSpy.emit(lost)
+        backoffWake.prepareForSleep()
         backoffWake.resumeAfterWake()
         let backoffRecovered = await waitSmokeUntil { backoffSpy.connections.count == 3 }
-        check("D29b", "退避中休眠后唤醒仍恢复连接（无孤儿排程）", backoffRecovered)
+        check("D29b", "退避中休眠后立即唤醒仍恢复连接", backoffRecovered)
+        backoffSpy.nextConnectFailure = lost
+        backoffSpy.emit(lost)
+        let retryAgain = await waitSmokeUntil { backoffSpy.connections.count == 5 }
+        check("D29c", "重连时同步失败仍可登记下一次重试", retryAgain)
         backoffWake.terminateAllSessions()
 
         // 回归：自愈决策只消费结构化 failureKind，与展示文案彻底解耦——

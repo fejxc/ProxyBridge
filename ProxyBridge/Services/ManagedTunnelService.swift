@@ -17,6 +17,13 @@ final class ManagedTunnelService: TunnelService {
     private struct RecoveryPolicyState {
         var retryTask: Task<Void, Never>?              // 错误退避重连排程
         var recoveryTask: Task<Void, Never>?           // 业务失败受控重建排程；与错误退避重试分开，避免语义混用
+        mutating func cancelScheduledWork() {
+            retryTask?.cancel()
+            retryTask = nil
+            recoveryTask?.cancel()
+            recoveryTask = nil
+        }
+
         var generation = UUID()                        // 会话代际（取消旧排程用）
         var attempts = 0                               // 退避重试计数
         var connectedAt: Date?                         // 连接稳定起点（60 秒后重置退避）
@@ -76,7 +83,7 @@ final class ManagedTunnelService: TunnelService {
     func jitteredRetryDelay(attempt: Int) -> Double {
         let base = Self.retryDelay(attempt: attempt, base: retryBaseSeconds, maximum: maximumRetrySeconds)
         let jitter = retryJitterOverride ?? Double.random(in: -0.2...0.2)
-        return max(0, base * (1 + jitter))
+        return max(0, min(maximumRetrySeconds, base * (1 + jitter)))
     }
 
     /// 测试注入：固定抖动比例（nil = 随机 ±20%）。
@@ -140,8 +147,7 @@ final class ManagedTunnelService: TunnelService {
         desired[profileID] = nil
         // 先取消排程再整对象移除：等价于旧实现十余个字典的 removeValue/置 nil 总和，
         // 且未来新增性质字段时不会再出现「清理漏键」
-        policies[profileID]?.retryTask?.cancel()
-        policies[profileID]?.recoveryTask?.cancel()
+        policies[profileID]?.cancelScheduledWork()
         policies.removeValue(forKey: profileID)
         resumeIDs.remove(profileID)
         if let reason = systemReason {
@@ -244,8 +250,7 @@ final class ManagedTunnelService: TunnelService {
         })
         // 取消全部重连/重建排程并换代：休眠期间旧任务不得醒来重建
         for id in policies.keys {
-            policies[id]?.retryTask?.cancel()
-            policies[id]?.recoveryTask?.cancel()
+            policies[id]?.cancelScheduledWork()
             policies[id]?.generation = UUID()
         }
         // 退避计数与冲突/业务重建预算一并归零：睡眠期间时间照走，跨睡眠携带的
@@ -321,8 +326,6 @@ final class ManagedTunnelService: TunnelService {
     private func applyNetworkRestoration(id: UUID) {
         guard desired[id]?.profile.reconnectEnabled == true else { return }
         if policies[id]?.retryTask != nil {
-            // 仅摘除不 cancel：reconnectNow 会换代，旧任务醒来撞上新代际自然终结
-            policies[id]?.retryTask = nil
             reconnectNow(id: id, reason: "网络已恢复")
         } else if isActive(profileID: id) {
             underlying.disconnectForSystemReason(profileID: id, reason: "网络已恢复")
@@ -333,6 +336,7 @@ final class ManagedTunnelService: TunnelService {
     /// 立即按期望配置重连：重新解析端点、重置健康检查排程与退避计数。
     private func reconnectNow(id: UUID, reason: String) {
         guard !sleeping, var configuration = desired[id], configuration.profile.reconnectEnabled else { return }
+        policies[id]?.cancelScheduledWork()
         if let resolve = resolveEndpoint { configuration.localEndpoint = resolve(configuration.profile) }
         desired[id] = configuration
         policies[id, default: .init()].generation = UUID()
@@ -357,8 +361,7 @@ final class ManagedTunnelService: TunnelService {
         monitor?.cancel(); monitor = nil
         // 先取消全部排程，再整表移除：一次 removeAll 取代旧实现的十余个逐字典清空
         for id in policies.keys {
-            policies[id]?.retryTask?.cancel()
-            policies[id]?.recoveryTask?.cancel()
+            policies[id]?.cancelScheduledWork()
         }
         policies.removeAll()
         desired.removeAll(); resumeIDs.removeAll()
@@ -459,13 +462,13 @@ final class ManagedTunnelService: TunnelService {
         policies[id, default: .init()].lastObservedRemoteFailures = nil
         snapshot.humanReadableDetail = "\(reason)；\(String(format: "%.1f", delay)) 秒后重连"
         snapshots[id] = snapshot
-        // 排程任务持有 generation 副本（而非闭包捕获可变字典）：取消时 defer
-        // 摘除条目不会连带破坏代际校验；唤醒后重新排程也不受旧任务干扰。
+        // 取消时同步摘除。执行时先释放登记，再进入可能同步上报下一次失败的 connect。
         policies[id, default: .init()].retryTask = Task { @MainActor [weak self] in
-            defer { self?.policies[id]?.retryTask = nil }
             do { try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000)) }
             catch { return }
-            guard let self, !self.sleeping, self.policies[id]?.generation == generation,
+            guard let self, !Task.isCancelled else { return }
+            self.policies[id]?.retryTask = nil
+            guard !self.sleeping, self.policies[id]?.generation == generation,
                   var configuration = self.desired[id], configuration.profile.reconnectEnabled else { return }
             if let resolve = self.resolveEndpoint { configuration.localEndpoint = resolve(configuration.profile) }
             self.desired[id] = configuration
@@ -579,17 +582,11 @@ final class ManagedTunnelService: TunnelService {
         )
         snapshot.appendRecoveryDecision(decision)
         snapshots[id] = snapshot
-        onEvent?(.snapshot(snapshot))
-
         policies[id, default: .init()].recoveryTask = Task { @MainActor [weak self] in
-            defer {
-                // 醒来即摘除条目（与下方守卫无关）：否则孤儿条目会让 isActive
-                // 永真，该 profile 的 connect() 被永久拒绝
-                self?.policies[id]?.recoveryTask = nil
-            }
             do { try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000)) }
             catch { return }
-            guard let self else { return }
+            guard let self, !Task.isCancelled else { return }
+            self.policies[id]?.recoveryTask = nil
             guard !self.sleeping, self.policies[id]?.generation == generation,
                   var configuration = self.desired[id], configuration.profile.autoRepairEnabled else { return }
             if let resolve = self.resolveEndpoint { configuration.localEndpoint = resolve(configuration.profile) }
@@ -605,10 +602,14 @@ final class ManagedTunnelService: TunnelService {
                 self.snapshots[id] = snapshot
                 self.onEvent?(.snapshot(snapshot))
             }
+            guard self.policies[id]?.generation == generation, !self.sleeping,
+                  self.desired[id]?.profile.autoRepairEnabled == true else { return }
             // 先显式释放旧 Session，再连接；coordinator 的 connect 用新 Session 替换旧终态。
             self.underlying.disconnectForSystemReason(profileID: id, reason: "业务通路窗口内多次失败")
+            guard self.policies[id]?.generation == generation, !self.sleeping else { return }
             self.underlying.connect(configuration: configuration)
         }
+        onEvent?(.snapshot(snapshot))
     }
 
     private func startMonitor() {

@@ -8,8 +8,14 @@ final class RuntimeTunnelSpy: TunnelService {
     var remoteChecks = 0
     var localChecks = 0
     var stops = 0
+    var nextConnectFailure: TunnelSnapshot?
     func connect(configuration: TunnelConfiguration) {
         connections.append(configuration)
+        if let failure = nextConnectFailure {
+            nextConnectFailure = nil
+            emit(failure)
+            return
+        }
         active.insert(configuration.profile.id)
         var snapshot = TunnelSnapshot.idle(configuration.profile.id)
         snapshot.phase = .connecting
