@@ -452,6 +452,40 @@ final class AppViewModelFeatureTests: XCTestCase {
         runtime.terminateAllSessions()
     }
 
+    func testRelayIdleResumeAndStopBetweenTicks() {
+        let second: UInt64 = 1_000_000_000
+        var stats = TCPRelay.Statistics(profileID: UUID(), sessionID: UUID())
+        stats.start(port: 1234, now: 0)
+        XCTAssertGreaterThan(stats.interval, 1)
+        XCTAssertTrue(stats.resume(now: second), "新连接及时恢复统计")
+        stats.tick(connections: 1, now: 2 * second)
+        XCTAssertEqual(stats.value.activeConnections, 1)
+        XCTAssertGreaterThan(stats.interval, 1, "无流量的长连接也应降频")
+
+        XCTAssertTrue(stats.record(upload: true, count: 120, now: 6 * second))
+        XCTAssertEqual(stats.interval, 1)
+        XCTAssertFalse(stats.record(upload: false, count: 50, now: 6 * second + second / 2))
+        stats.tick(connections: 1, now: 7 * second)
+        XCTAssertEqual(stats.value.uploadRate, 120, "空闲时间不应摊薄首个采样")
+        XCTAssertEqual(stats.value.downloadRate, 50)
+        XCTAssertEqual(stats.interval, 1)
+        stats.tick(connections: 1, now: 8 * second)
+        XCTAssertEqual(stats.value.uploadRate, 0)
+        XCTAssertEqual(stats.value.downloadRate, 0)
+        XCTAssertGreaterThan(stats.interval, 1)
+
+        XCTAssertTrue(stats.record(upload: false, count: 17, now: 9 * second))
+        let sequence = stats.value.sequence
+        stats.stop()
+        XCTAssertEqual(stats.value.sequence, sequence + 1)
+        XCTAssertFalse(stats.value.isRunning)
+        XCTAssertEqual(stats.value.activeConnections, 0)
+        XCTAssertEqual(stats.value.uploadBytes, 120)
+        XCTAssertEqual(stats.value.downloadBytes, 67, "停止前尚未发布的增量也要计入终态")
+        XCTAssertEqual(stats.value.uploadRate, 0)
+        XCTAssertEqual(stats.value.downloadRate, 0)
+    }
+
     /// 本地 Relay 端口冲突（固定端口被占）同样限时自动重连。
     func testLocalRelayConflictRetriesWithinWindow() async {
         let spy = TunnelSpy()

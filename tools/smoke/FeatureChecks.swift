@@ -135,6 +135,20 @@ extension SmokeMain {
                 && settings.remoteCheckIntervalSeconds == 30 && settings.checkForUpdates
                 && settings.language == .system)
 
+        var stats = TCPRelay.Statistics(profileID: UUID(), sessionID: UUID())
+        stats.start(port: 7890, now: 0)
+        let idleInterval = stats.interval
+        let resumed = stats.record(upload: true, count: 120, now: 5_000_000_000)
+        stats.tick(connections: 1, now: 6_000_000_000)
+        check("RT01", "空闲降频后首次传输恢复每秒采样，速率排除空闲时间",
+              idleInterval == 5 && resumed && stats.interval == 1 && stats.value.uploadRate == 120)
+        stats.tick(connections: 1, now: 7_000_000_000)
+        let idleAgain = stats.interval == 5 && stats.value.uploadRate == 0
+        _ = stats.record(upload: false, count: 17, now: 8_000_000_000)
+        stats.stop()
+        check("RT02", "无流量的长连接也降频，停止时保留最后一批字节",
+              idleAgain && !stats.value.isRunning && stats.value.uploadBytes == 120 && stats.value.downloadBytes == 17)
+
         // F06 ManagedTunnelService 网络恢复：退避中的立即重连、活跃的回收重建、未开自动重连的不动
         await networkRestorationChecks()
 

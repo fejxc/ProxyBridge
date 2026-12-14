@@ -24,7 +24,6 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
     var onStatistics: (@Sendable (TrafficSnapshot) -> Void)?
     var onFailure: (@Sendable (String, TunnelFailureKind) -> Void)?
     private let queue = DispatchQueue(label: "ProxyBridge.tcp-relay", qos: .utility)
-    private let profileID: UUID
     private var listener: NWListener?
     private var pairs: [UUID: Pair] = [:]
     private var startup: CheckedContinuation<UInt16, Error>?
@@ -33,16 +32,11 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
     private var stopped = false
     private var started = false
     private var target: LocalProxyEndpoint?
-    private var value: TrafficSnapshot
-    private var lastUpload: UInt64 = 0
-    private var lastDownload: UInt64 = 0
-    private var lastTick = DispatchTime.now().uptimeNanoseconds
-    private var sampleID: UInt64 = 0
+    private var statistics: Statistics
     private let connectionLimit = 256
 
     init(profileID: UUID) {
-        self.profileID = profileID
-        value = TrafficSnapshot(profileID: profileID, sessionID: sessionID)
+        statistics = Statistics(profileID: profileID, sessionID: sessionID)
     }
 
     func start(port: UInt16, target: LocalProxyEndpoint) async throws -> UInt16 {
@@ -92,15 +86,16 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
         switch state {
         case .ready:
             guard let port = listener?.port?.rawValue else { fail("无法读取 Relay 监听端口", kind: .permanent); return }
-            value.relayPort = port; value.isRunning = true
-            lastTick = DispatchTime.now().uptimeNanoseconds
-            value.sequence += 1
+            guard timer == nil else { return }
+            statistics.start(port: port)
             startupTimeout?.cancel(); startupTimeout = nil
             startup?.resume(returning: port); startup = nil
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(50))
             timer.setEventHandler { [weak self] in self?.publishTick() }
-            self.timer = timer; timer.resume(); onStatistics?(value)
+            self.timer = timer
+            scheduleStatistics()
+            timer.resume()
+            onStatistics?(statistics.value)
         case .failed(let error):
             fail("本地 Relay 监听失败：\(error.localizedDescription)", kind: .localRelayConflict)
         case .waiting(let error):
@@ -130,10 +125,8 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
         listener?.cancel(); listener = nil
         let connections = Array(pairs.values); pairs.removeAll()
         connections.forEach { $0.close() }
-        value.sequence += 1
-        value.isRunning = false; value.uploadRate = 0; value.downloadRate = 0
-        value.activeConnections = 0
-        onStatistics?(value)
+        statistics.stop()
+        onStatistics?(statistics.value)
     }
 
     private func accept(_ incoming: NWConnection) {
@@ -144,30 +137,96 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
         let outgoing = NWConnection(host: NWEndpoint.Host(target.host), port: NWEndpoint.Port(rawValue: UInt16(target.port))!, using: parameters)
         let pair = Pair(incoming: incoming, outgoing: outgoing, queue: queue)
         pairs[pair.id] = pair
+        resumeStatistics()
         pair.transferred = { [weak self] upload, count in
-            guard let self, !self.stopped else { return }
-            if upload { self.value.uploadBytes += UInt64(count) }
-            else { self.value.downloadBytes += UInt64(count) }
+            guard let self, !self.stopped, count > 0 else { return }
+            if self.statistics.record(upload: upload, count: count) { self.scheduleStatistics() }
         }
-        pair.finished = { [weak self] id in self?.pairs[id] = nil }
+        pair.finished = { [weak self] id in
+            guard let self, !self.stopped else { return }
+            self.pairs[id] = nil
+            self.resumeStatistics()
+        }
         pair.start()
+    }
+
+    private func scheduleStatistics() {
+        let interval = statistics.interval
+        timer?.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
+    }
+
+    /// 新连接、断开或空闲长连接恢复传输时，只在首次事件重排定时器。
+    private func resumeStatistics() {
+        if statistics.resume() { scheduleStatistics() }
     }
 
     private func publishTick() {
         guard !stopped else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        let duration = Double(now - lastTick) / 1_000_000_000
-        guard duration > 0 else { return }
-        value.sequence += 1
-        value.uploadRate = Double(value.uploadBytes - lastUpload) / duration
-        value.downloadRate = Double(value.downloadBytes - lastDownload) / duration
-        value.activeConnections = pairs.count
-        sampleID += 1
-        value.samples.append(TrafficRateSample(id: sampleID, time: Date(), upload: value.uploadRate, download: value.downloadRate))
-        value.samples.removeAll { $0.time.timeIntervalSinceNow < -60 }
-        if value.samples.count > 60 { value.samples.removeFirst(value.samples.count - 60) }
-        lastUpload = value.uploadBytes; lastDownload = value.downloadBytes; lastTick = now
-        onStatistics?(value)
+        let previous = statistics.interval
+        statistics.tick(connections: pairs.count)
+        if previous != statistics.interval { scheduleStatistics() }
+        onStatistics?(statistics.value)
+    }
+
+    /// 仅在 Relay 串行队列上使用。空闲仍定期裁剪 60 秒曲线，恢复时仅重置时间基准。
+    struct Statistics {
+        private(set) var value: TrafficSnapshot
+        private var isIdle = true
+        var interval: TimeInterval { isIdle ? 5 : 1 }
+        private var lastUpload: UInt64 = 0
+        private var lastDownload: UInt64 = 0
+        private var lastTick: UInt64 = 0
+        private var sampleID: UInt64 = 0
+
+        init(profileID: UUID, sessionID: UUID) {
+            value = TrafficSnapshot(profileID: profileID, sessionID: sessionID)
+        }
+
+        mutating func start(port: UInt16, now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+            value.relayPort = port
+            value.isRunning = true
+            value.sequence += 1
+            lastTick = now
+        }
+
+        /// 返回值表示是否需要重排定时器。连续传输时不重复读时钟或推迟采样。
+        mutating func resume(now: UInt64? = nil) -> Bool {
+            guard isIdle else { return false }
+            isIdle = false
+            lastTick = now ?? DispatchTime.now().uptimeNanoseconds
+            return true
+        }
+
+        mutating func record(upload: Bool, count: Int, now: UInt64? = nil) -> Bool {
+            if upload { value.uploadBytes += UInt64(count) }
+            else { value.downloadBytes += UInt64(count) }
+            return resume(now: now)
+        }
+
+        mutating func tick(connections: Int, now: UInt64 = DispatchTime.now().uptimeNanoseconds) {
+            guard now > lastTick else { return }
+            let duration = Double(now - lastTick) / 1_000_000_000
+            value.sequence += 1
+            value.uploadRate = Double(value.uploadBytes - lastUpload) / duration
+            value.downloadRate = Double(value.downloadBytes - lastDownload) / duration
+            value.activeConnections = connections
+            isIdle = value.uploadBytes == lastUpload && value.downloadBytes == lastDownload
+            sampleID += 1
+            value.samples.append(TrafficRateSample(id: sampleID, time: Date(), upload: value.uploadRate, download: value.downloadRate))
+            value.samples.removeAll { $0.time.timeIntervalSinceNow < -60 }
+            if value.samples.count > 60 { value.samples.removeFirst(value.samples.count - 60) }
+            lastUpload = value.uploadBytes
+            lastDownload = value.downloadBytes
+            lastTick = now
+        }
+
+        mutating func stop() {
+            value.sequence += 1
+            value.isRunning = false
+            value.uploadRate = 0
+            value.downloadRate = 0
+            value.activeConnections = 0
+        }
     }
 
     private final class Pair: @unchecked Sendable {
