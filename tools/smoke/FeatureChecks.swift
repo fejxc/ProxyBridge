@@ -63,6 +63,18 @@ extension SmokeMain {
         [10.11.154.192]:20064 ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC
         [10.11.154.192]:20064 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD
         """
+        let command = await HostKeyCommand.run(executable: "/bin/sh", arguments: ["-c",
+            "printf '%0131072d' 0 >&2; printf '%0131072d' 0; printf end; exit 7"], timeout: 4)
+        check("HK01", "指纹子进程大输出和非零退出状态均可收集",
+              command?.status == 7 && command?.stdout.count == 131075 && command?.stdout.hasSuffix("end") == true)
+        let start = ContinuousClock.now
+        let timeout = await HostKeyCommand.run(executable: "/bin/sh", arguments: ["-c", "sleep 2 & printf partial"], timeout: 0.15)
+        check("HK02", "继承管道的后代不会拖住指纹扫描", timeout == nil && start.duration(to: .now) < .seconds(1.5))
+        let cancelled = Task { await HostKeyCommand.run(executable: "/bin/sleep", arguments: ["3"], timeout: 4) }
+        try? await Task.sleep(for: .milliseconds(100))
+        cancelled.cancel()
+        let result = await cancelled.value
+        check("HK03", "取消指纹子进程时及时结束等待", result == nil && start.duration(to: .now) < .seconds(2))
         let records = HostKeyTrustService.parseKeyScanOutput(scan)
         check("F02a", "keyscan 解析去重并 ed25519 优先",
               records.count == 2 && records.first?.keyType == "ssh-ed25519" && records.first?.hostField == "[10.11.154.192]:20064")

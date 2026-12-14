@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 
 /// 一条远端主机公钥（ssh-keyscan 产出）。
 struct HostKeyRecord: Equatable, Sendable {
@@ -10,6 +11,16 @@ struct HostKeyRecord: Equatable, Sendable {
     var keyBlob: String
     /// `SHA256:…`（无 padding），与 OpenSSH 展示一致。
     var fingerprint: String
+
+    /// 与本次扫描绑定，避免并发扫描覆盖另一台主机的写入路径。
+    fileprivate(set) var resolvedKnownHostsURL: URL?
+
+    init(hostField: String, keyType: String, keyBlob: String, fingerprint: String) {
+        self.hostField = hostField
+        self.keyType = keyType
+        self.keyBlob = keyBlob
+        self.fingerprint = fingerprint
+    }
 
     /// 完整 known_hosts 行。
     var knownHostsLine: String { "\(hostField) \(keyType) \(keyBlob)" }
@@ -28,7 +39,7 @@ protocol HostKeyTrustProviding: AnyObject {
 /// 真实实现：`/usr/bin/ssh-keyscan` + CryptoKit SHA256 指纹 + 原子追加。
 /// 写入目标不能写死 ~/.ssh/known_hosts：用户 ssh config 若配置了 `UserKnownHostsFile`，
 /// ssh 实际查用的文件与默认文件不同，把信任写进默认文件会让应用内 TOFU 静默失效
-/// （主机密钥反复失败）。因此 trust 时先经 `ssh -G`（仅解析配置、不发起连接）取生效路径。
+/// （主机密钥反复失败）。因此扫描成功后经 `ssh -G`（仅解析配置、不发起连接）取生效路径。
 @MainActor
 final class HostKeyTrustService: HostKeyTrustProviding {
     /// 回落/注入路径：显式注入（测试缝隙）时即为写入目标；否则为解析失败时的兜底。
@@ -36,48 +47,36 @@ final class HostKeyTrustService: HostKeyTrustProviding {
     /// true = init 显式注入路径：跳过 ssh -G 解析，直接读写注入文件（单测不产生子进程）。
     private let isExplicitKnownHosts: Bool
 
-    init(knownHostsURL: URL? = nil) {
-        if let knownHostsURL {
-            self.knownHostsURL = knownHostsURL
-            self.isExplicitKnownHosts = true
-        } else {
-            let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
-            if !FileManager.default.fileExists(atPath: sshDir.path) {
-                try? FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sshDir.path)
-            }
-            self.knownHostsURL = sshDir.appendingPathComponent("known_hosts")
-            self.isExplicitKnownHosts = false
-        }
+    private let runCommand: HostKeyCommand.Runner
+
+    init(knownHostsURL: URL? = nil, runCommand: @escaping HostKeyCommand.Runner = HostKeyCommand.run) {
+        self.runCommand = runCommand
+        self.isExplicitKnownHosts = knownHostsURL != nil
+        // 目录与权限统一在实际写入新文件时创建。
+        self.knownHostsURL = knownHostsURL ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".ssh/known_hosts")
     }
 
     func scan(host: String, port: Int) async -> [HostKeyRecord] {
         guard port > 0, port <= 65_535 else { return [] }
         // -T 限时；-t 限定现代算法（避免过时的 ssh-dss/CVE-2023-48795 前的弱协商噪音）
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh-keyscan")
-        process.arguments = ["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", String(port), "--", host]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-        do { try process.run() } catch { return [] }
-        let deadline = Date().addingTimeInterval(8)
-        while process.isRunning && Date() < deadline {
-            try? await Task.sleep(nanoseconds: 50_000_000)
+        guard let result = await runCommand(
+            "/usr/bin/ssh-keyscan", ["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", String(port), "--", host], 8
+        ), !Task.isCancelled else { return [] }
+        // 保留 keyscan 部分成功时已返回的有效密钥。同步 trust 不应在主线程等待 ssh -G。
+        var records = Self.parseKeyScanOutput(result.stdout)
+        if !isExplicitKnownHosts, let first = records.first,
+           let target = Self.hostAndPort(fromHostField: first.hostField) {
+            let url = await resolveEffectiveKnownHostsFile(host: target.host, port: target.port)
+            for index in records.indices { records[index].resolvedKnownHostsURL = url }
         }
-        if process.isRunning {
-            process.terminate()
-            return []
-        }
-        guard let outputPipe = process.standardOutput as? Pipe else { return [] }
-        let data = outputPipe.fileHandleForReading.readDataToEndOfFile()
-        let text = String(data: data, encoding: .utf8) ?? ""
-        return Self.parseKeyScanOutput(text)
+        return Task.isCancelled ? [] : records
     }
 
     func trust(_ records: [HostKeyRecord]) -> Bool {
         guard !records.isEmpty else { return false }
         // 去重必须对照写入目标本身：目标文件里已有的行才算「已信任」
-        let targetURL = trustTargetURL(for: records)
+        let targetURL = isExplicitKnownHosts ? knownHostsURL : (records.first?.resolvedKnownHostsURL ?? knownHostsURL)
         let existing = (try? String(contentsOf: targetURL, encoding: .utf8)) ?? ""
         let existingLines = Set(existing.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) })
         let newLines = records.map(\.knownHostsLine).filter { !existingLines.contains($0) }
@@ -105,27 +104,16 @@ final class HostKeyTrustService: HostKeyTrustProviding {
         }
     }
 
-    /// 信任写入目标：显式注入优先（测试缝隙，恒不走解析）；否则按 ssh 生效配置解析；
-    /// 解析任一环失败回落默认 ~/.ssh/known_hosts（与历史行为一致）。
-    private func trustTargetURL(for records: [HostKeyRecord]) -> URL {
-        if isExplicitKnownHosts { return knownHostsURL }
-        // hostField 记录了 keyscan 时的主机与端口，反解后让 `ssh -G` 以与生产 ssh
-        // 连接相同的参数视角（host + port）解析配置，Match 块才能命中同一条分支
-        guard let first = records.first,
-              let hostPort = Self.hostAndPort(fromHostField: first.hostField),
-              let resolved = Self.resolveEffectiveKnownHostsFile(host: hostPort.host, port: hostPort.port) else {
-            return knownHostsURL
-        }
-        return resolved
-    }
-
     /// 解析 ssh 实际生效的 UserKnownHostsFile 首选文件；任一环失败返回 nil（由调用方回落）。
     /// 注意：`ssh -G` 以当前用户身份解析配置——known_hosts 路径极少落在按 user 区分的
     /// Match 块里，与生产 ssh 一致；极端配置（按远端用户命中的 `UserKnownHostsFile`）仍可能有偏差。
-    private static func resolveEffectiveKnownHostsFile(host: String, port: Int) -> URL? {
+    private func resolveEffectiveKnownHostsFile(host: String, port: Int) async -> URL? {
         guard port > 0, port <= 65_535, !host.isEmpty else { return nil }
-        guard let output = runSSHG(host: host, port: port),
-              let raw = parseUserKnownHostsFile(fromGOutput: output) else { return nil }
+        // `--` 防止以 `-` 开头的主机名被当作选项。仅信任成功退出的配置解析结果。
+        guard let result = await runCommand(
+            "/usr/bin/ssh", ["-G", "-p", String(port), "--", host], 2
+        ), result.status == 0,
+           let raw = Self.parseUserKnownHostsFile(fromGOutput: result.stdout) else { return nil }
         var path = raw
         if path.hasPrefix("~") {
             // ssh -G 通常已把 `~` 展开为绝对路径，这里只兜底裸 `~/` 写法；
@@ -136,34 +124,6 @@ final class HostKeyTrustService: HostKeyTrustProviding {
         // 相对路径的语义依赖 ssh 进程的 cwd（各处启动方式不同），宁可回落默认文件也不写错位置
         guard path.hasPrefix("/") else { return nil }
         return URL(fileURLWithPath: path)
-    }
-
-    /// 运行 `ssh -G -p <port> -- <host>` 取生效配置全文。
-    /// `-G` 只做配置解析、不发起网络连接，与生产 ssh 同读 ~/.ssh/config，
-    /// 因此解析出的路径即连接时实际查用的文件。
-    private static func runSSHG(host: String, port: Int) -> String? {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        // `--` 防止以 `-` 开头的主机名被当作选项（Process 直传 argv，无 shell 注入面）
-        process.arguments = ["-G", "-p", String(port), "--", host]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { return nil }
-        // 有界等待（waitUntilExit 无超时，参考 UpdateInstaller.mount）：ssh -G 仅解析本地
-        // 配置、通常毫秒级返回，2 秒仅为异常配置（如庞大的 Include）兜底；trust 是低频
-        // 用户操作，协议签名限定同步返回，最坏阻塞主线程 2 秒可接受
-        let deadline = Date().addingTimeInterval(2)
-        while process.isRunning && Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.05)
-        }
-        if process.isRunning {
-            process.terminate()
-            return nil
-        }
-        guard process.terminationStatus == 0 else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        return String(data: data, encoding: .utf8)
     }
 
     // MARK: - 纯函数（测试覆盖）
@@ -240,5 +200,77 @@ final class HostKeyTrustService: HostKeyTrustProviding {
         let digest = SHA256.hash(data: blob)
         let base64 = Data(digest).base64EncodedString()
         return "SHA256:" + base64.trimmingCharacters(in: CharacterSet(charactersIn: "="))
+    }
+}
+
+/// 两个短命令共用：运行时排空 stdout，退出和 EOF 可乱序；超时覆盖后代继承写端的情形。
+/// 非 MainActor 上启动，AsyncStream 的单个消费者串行处理事件，取消等待不会阻塞线程。
+enum HostKeyCommand {
+    typealias Runner = @Sendable (String, [String], TimeInterval) async -> (stdout: String, status: Int32)?
+
+    private enum Event: Sendable {
+        case bytes(Data)
+        case eof
+        case exited(Int32)
+    }
+
+    @Sendable static func run(executable: String, arguments: [String], timeout: TimeInterval) async -> (stdout: String, status: Int32)? {
+        guard !Task.isCancelled else { return nil }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        let reader = pipe.fileHandleForReading
+        let fd = reader.fileDescriptor
+        guard fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else { return nil }
+
+        let (events, continuation) = AsyncStream<Event>.makeStream()
+        process.terminationHandler = { continuation.yield(.exited($0.terminationStatus)) }
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .global(qos: .utility))
+        source.setCancelHandler { try? reader.close() }
+        source.setEventHandler {
+            var buffer = [UInt8](repeating: 0, count: 16384)
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 {
+                continuation.yield(.bytes(Data(buffer.prefix(count))))
+            } else if count == 0 {
+                source.cancel()
+                continuation.yield(.eof)
+            } else if errno != EAGAIN && errno != EINTR {
+                continuation.finish()
+            }
+        }
+        source.resume()
+        let timer = Task {
+            try await Task.sleep(for: .seconds(timeout))
+            continuation.finish()
+        }
+        defer {
+            timer.cancel()
+            continuation.finish()
+            source.cancel()
+            // 仅终止此 Process。不能在 Foundation 回收后用缓存的 PID 延迟强杀。
+            if process.isRunning { process.terminate() }
+        }
+        do { try process.run() } catch { return nil }
+        var output = Data()
+        var status: Int32?
+        var reachedEOF = false
+        for await event in events {
+            guard !Task.isCancelled else { return nil }
+            switch event {
+            case .bytes(let data): output.append(data)
+            case .eof: reachedEOF = true
+            case .exited(let code): status = code
+            }
+            if reachedEOF, let status {
+                guard let text = String(data: output, encoding: .utf8) else { return nil }
+                return (text, status)
+            }
+        }
+        return nil
     }
 }

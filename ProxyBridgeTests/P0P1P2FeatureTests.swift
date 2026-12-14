@@ -57,6 +57,61 @@ final class HostKeyTrustTests: XCTestCase {
         XCTAssertEqual(third.filter { $0 == "\n" }.count, first.filter { $0 == "\n" }.count + 1)
     }
 
+    func testScanBindsEffectiveFileToRecordsAndKeepsPartialKeyscanResults() async {
+        let sample = Self.sampleScan
+        let service = HostKeyTrustService { executable, arguments, timeout in
+            if executable == "/usr/bin/ssh-keyscan" {
+                XCTAssertEqual(arguments, ["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p", "20064", "--", "10.11.154.192"])
+                XCTAssertEqual(timeout, 8)
+                return (sample, 1)
+            }
+            XCTAssertEqual(executable, "/usr/bin/ssh")
+            XCTAssertEqual(arguments, ["-G", "-p", "20064", "--", "10.11.154.192"])
+            XCTAssertEqual(timeout, 2)
+            return ("userknownhostsfile /tmp/test-first /tmp/test-second", 0)
+        }
+        let records = await service.scan(host: "10.11.154.192", port: 20064)
+        XCTAssertEqual(records.map { $0.resolvedKnownHostsURL?.path }, ["/tmp/test-first", "/tmp/test-first"])
+        let failed = HostKeyTrustService { executable, _, _ in
+            executable.hasSuffix("keyscan") ? (sample, 0) : ("userknownhostsfile /tmp/failed", 1)
+        }
+        let fallback = await failed.scan(host: "10.11.154.192", port: 20064)
+        XCTAssertEqual(fallback, HostKeyTrustService.parseKeyScanOutput(sample))
+    }
+
+    func testCommandDrainsLargeOutputAndIgnoresStderr() async throws {
+        let result = await HostKeyCommand.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "head -c 1048576 /dev/zero >&2; head -c 1048576 /dev/zero; printf tail; exit 7"],
+            timeout: 4
+        )
+        let output = try XCTUnwrap(result)
+        XCTAssertEqual(output.status, 7)
+        XCTAssertEqual(output.stdout.utf8.count, 1_048_580)
+        XCTAssertTrue(output.stdout.hasSuffix("tail"))
+    }
+
+    func testCommandTimeoutCoversInheritedWriterAndEarlyEOF() async {
+        for command in ["sleep 2 & printf partial", "exec 1>&-; exec sleep 2"] {
+            let start = ContinuousClock.now
+            let result = await HostKeyCommand.run(executable: "/bin/sh", arguments: ["-c", command], timeout: 0.15)
+            XCTAssertNil(result)
+            XCTAssertLessThan(start.duration(to: .now), .seconds(1.5))
+        }
+    }
+
+    func testCommandCancellationAndInvalidOutput() async throws {
+        let task = Task { await HostKeyCommand.run(executable: "/bin/sleep", arguments: ["4"], timeout: 3) }
+        try await Task.sleep(for: .milliseconds(100))
+        let start = ContinuousClock.now
+        task.cancel()
+        let cancelled = await task.value
+        XCTAssertNil(cancelled)
+        let invalid = await HostKeyCommand.run(executable: "/bin/sh", arguments: ["-c", "printf '\\377'"], timeout: 3)
+        XCTAssertNil(invalid)
+        XCTAssertLessThan(start.duration(to: .now), .seconds(1.5))
+    }
+
     static let blobBase64 = "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABB1234"
 }
 
