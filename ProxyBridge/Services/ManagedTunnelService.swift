@@ -55,6 +55,8 @@ final class ManagedTunnelService: TunnelService {
     var hardFailureEvidenceWindowSeconds: Double = 600
     /// 两次业务失败重建的最小间隔；测试注入更短值。
     var businessRecoveryCooldownSeconds: Double = 60
+    /// 网络恢复时多 profile 错峰重建的间隔（秒）；测试注入更短值。
+    var networkRestorationStaggerSeconds: Double = 0.5
     /// 滚动窗口大小，与 maximumBusinessRecoveries 共同防重连风暴。
     var businessRecoveryWindowSeconds: Double = 300
     /// 窗口内最多自动重建次数；超过后继续探测并提示需人工/等环境恢复。
@@ -68,6 +70,17 @@ final class ManagedTunnelService: TunnelService {
     static func retryDelay(attempt: Int, base: Double = 1, maximum: Double = 60) -> Double {
         min(maximum, base * pow(2, Double(min(max(attempt, 0), 20))))
     }
+
+    /// 退避延时加 ±20% 随机抖动：多 profile 同时断线时避免退避节拍对齐，
+    /// 减少重连风暴对服务器/网络的同步冲击。测试可注入固定抖动便于断言。
+    func jitteredRetryDelay(attempt: Int) -> Double {
+        let base = Self.retryDelay(attempt: attempt, base: retryBaseSeconds, maximum: maximumRetrySeconds)
+        let jitter = retryJitterOverride ?? Double.random(in: -0.2...0.2)
+        return max(0, base * (1 + jitter))
+    }
+
+    /// 测试注入：固定抖动比例（nil = 随机 ±20%）。
+    var retryJitterOverride: Double?
 
     /// 可自动退避重试的故障：只看结构化分类（transientNetwork/processExited），
     /// 不再对展示文案做子串匹配——文案调整不会静默破坏自愈。
@@ -272,20 +285,49 @@ final class ManagedTunnelService: TunnelService {
     /// 网络路径恢复（Wi-Fi 重连/VPN 起来）：绕过退避立即重连，不再等 SSH ServerAlive 超时。
     /// 只作用于 desired 中且开启自动重连的 profile：退避中的取消等待；活跃的回收重建。
     /// 未开自动重连的会话保持原语义（死亡后进入终态，不自动恢复）。
+    /// 多 profile 逐个错峰重建（0.5s 间隔）：避免同时拉起多个 ssh 进程并同时
+    /// 打远端探测，触发服务器限流/端口冲突连锁。
     func handleNetworkRestoration() {
         guard !sleeping else { return }
-        for id in desired.keys {
-            guard desired[id]?.profile.reconnectEnabled == true else { continue }
-            if policies[id]?.retryTask != nil {
-                // 仅摘除不 cancel：reconnectNow 会换代，旧任务醒来撞上新代际自然终结
-                policies[id]?.retryTask = nil
-                reconnectNow(id: id, reason: "网络已恢复")
-            } else if isActive(profileID: id) {
-                underlying.disconnectForSystemReason(profileID: id, reason: "网络已恢复")
-                reconnectNow(id: id, reason: "网络已恢复")
+        // 先收集目标（迭代中不变更 desired），再按固定顺序错峰排程
+        let targets = desired.keys.filter {
+            desired[$0]?.profile.reconnectEnabled == true
+                && (policies[$0]?.retryTask != nil || isActive(profileID: $0))
+        }.sorted { $0.uuidString < $1.uuidString }
+        guard !targets.isEmpty else { return }
+        for (index, id) in targets.enumerated() {
+            let delay = Double(index) * networkRestorationStaggerSeconds
+            if delay == 0 {
+                applyNetworkRestoration(id: id)
+            } else {
+                scheduleNetworkRestoration(id: id, delay: delay)
             }
         }
         startMonitor()
+    }
+
+    /// 错峰排程：延迟后执行网络恢复重建；代际校验防休眠/断开后的过期排程。
+    private func scheduleNetworkRestoration(id: UUID, delay: Double) {
+        let generation = policies[id]?.generation ?? UUID()
+        Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000)) }
+            catch { return }
+            guard let self, !self.sleeping, self.policies[id]?.generation == generation,
+                  self.desired[id]?.profile.reconnectEnabled == true else { return }
+            self.applyNetworkRestoration(id: id)
+        }
+    }
+
+    private func applyNetworkRestoration(id: UUID) {
+        guard desired[id]?.profile.reconnectEnabled == true else { return }
+        if policies[id]?.retryTask != nil {
+            // 仅摘除不 cancel：reconnectNow 会换代，旧任务醒来撞上新代际自然终结
+            policies[id]?.retryTask = nil
+            reconnectNow(id: id, reason: "网络已恢复")
+        } else if isActive(profileID: id) {
+            underlying.disconnectForSystemReason(profileID: id, reason: "网络已恢复")
+            reconnectNow(id: id, reason: "网络已恢复")
+        }
     }
 
     /// 立即按期望配置重连：重新解析端点、重置健康检查排程与退避计数。
@@ -400,7 +442,7 @@ final class ManagedTunnelService: TunnelService {
         policies[id]?.connectedAt = nil
         let attempt = policies[id]?.attempts ?? 0
         policies[id, default: .init()].attempts = min(attempt + 1, 20)
-        scheduleRetry(id: id, delay: Self.retryDelay(attempt: attempt, base: retryBaseSeconds, maximum: maximumRetrySeconds), reason: snapshot.humanReadableDetail)
+        scheduleRetry(id: id, delay: jitteredRetryDelay(attempt: attempt), reason: snapshot.humanReadableDetail)
     }
 
     private func scheduleRetry(id: UUID, delay: Double, reason: String) {

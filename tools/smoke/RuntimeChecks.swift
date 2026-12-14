@@ -54,6 +54,17 @@ extension SmokeMain {
         }
         check("D01", "指数退避有上限", ManagedTunnelService.retryDelay(attempt: 0) == 1
               && ManagedTunnelService.retryDelay(attempt: 3) == 8 && ManagedTunnelService.retryDelay(attempt: 100) == 60)
+        // 抖动：注入固定 ±20% 验证公式；随机抖动落在 [0.8x, 1.2x] 区间
+        let jitterRuntime = make().0
+        jitterRuntime.retryBaseSeconds = 1
+        jitterRuntime.maximumRetrySeconds = 60
+        jitterRuntime.retryJitterOverride = 0.2
+        check("D01b", "退避抖动按注入比例放大", jitterRuntime.jitteredRetryDelay(attempt: 3) == 9.6)
+        jitterRuntime.retryJitterOverride = -0.2
+        check("D01c", "退避抖动按注入比例缩小", jitterRuntime.jitteredRetryDelay(attempt: 3) == 6.4)
+        jitterRuntime.retryJitterOverride = nil
+        let randomDelays = (0..<20).map { _ in jitterRuntime.jitteredRetryDelay(attempt: 3) }
+        check("D01d", "随机抖动落在 ±20% 区间", randomDelays.allSatisfy { $0 >= 6.4 && $0 <= 9.6 })
         check("D02", "认证与转发配置错误不自动重试",
               !ManagedTunnelService.shouldRetry(snapshot(.authRequired))
               && !ManagedTunnelService.shouldRetry(snapshot(.error, detail: "远程监听端口建立失败", kind: .remoteBindConflict)))

@@ -531,6 +531,30 @@ extension SmokeMain {
               manualSpy.connects.count == 1 && manualSpy.systemReasons.isEmpty)
         runtime.terminateAllSessions()
         manualRuntime.terminateAllSessions()
+
+        // F06c 多 profile 错峰重建：同时活跃时不得同一瞬间全部拉起
+        let staggerSpy = FeatureTunnelSpy()
+        let staggerRuntime = ManagedTunnelService(underlying: staggerSpy)
+        staggerRuntime.retryBaseSeconds = 0.05
+        staggerRuntime.monitorTickSeconds = 0.05
+        staggerRuntime.networkRestorationStaggerSeconds = 0.15
+        staggerRuntime.resolveEndpoint = nil
+        var pa = ServerProfile(name: "a", host: "10.0.0.11", sshPort: 22, username: "u", remotePort: 7890)
+        pa.reconnectEnabled = true
+        var pb = ServerProfile(name: "b", host: "10.0.0.12", sshPort: 22, username: "u", remotePort: 7891)
+        pb.reconnectEnabled = true
+        staggerRuntime.connect(configuration: TunnelConfiguration(profile: pa, localEndpoint: nil))
+        staggerRuntime.connect(configuration: TunnelConfiguration(profile: pb, localEndpoint: nil))
+        _ = await waitSmokeUntil { staggerSpy.isActive(profileID: pa.id) && staggerSpy.isActive(profileID: pb.id) }
+        let baseline = staggerSpy.connects.count // 初始建立各 1 次
+        staggerRuntime.handleNetworkRestoration()
+        // 第一个立即重建；第二个在错峰间隔之后——间隔窗口内只应有一个
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        let midCount = staggerSpy.connects.count - baseline
+        let allDone = await waitSmokeUntil { staggerSpy.connects.count - baseline == 2 }
+        check("F06c", "网络恢复多 profile 错峰重建（非同时拉起）",
+              allDone && midCount == 1)
+        staggerRuntime.terminateAllSessions()
     }
 
     @MainActor
