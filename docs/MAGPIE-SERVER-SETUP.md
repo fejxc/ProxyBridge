@@ -1,7 +1,7 @@
 # magpie 持久化运行与模型路由方案（hz.fejxc.top 服务器）
 
-> 整理日期：2026-12-10
-> 适用环境：Ubuntu 20.04 服务器 `hz.fejxc.top:5822`（SSH root 登录），macOS 本地通过 SSH Remote 使用 Codex Desktop / ZCode
+> 整理日期：2026-12-10（最新维护：2026-12-14）
+> 适用环境：Ubuntu 20.04 服务器 `hz.fejxc.top:5822`（SSH root 登录），macOS 本地通过 SSH Remote 使用 Codex Desktop / ZCode / PopAgent
 
 ---
 
@@ -20,7 +20,7 @@ magpie tui (tmux 持久化)  ──►  gateway http://127.0.0.1:3425
               备链路: ProxyBridge（Mac 反向 SSH 隧道，同端口 7890）
 ```
 
-- **magpie** 是模型路由网关 + TUI 管理界面，统一管理 Codex / Claude Code / ZCode 三个 agent 的模型选择。
+- **magpie** 是模型路由网关 + TUI 管理界面，统一管理 **Codex / Claude Code / ZCode** 三个 agent 的模型选择（另 `Antigravity CLI / agy` 已独立安装于服务器，不经 magpie 路由）。
 - **GPT 系模型**（codex provider，chatgpt.com）必须走本地代理 `wireproxy`（监听 `127.0.0.1:7890`）。
 - **GLM 系模型**（zcode-glm provider，open.bigmodel.cn）国内直连，通过 `NO_PROXY` 排除代理。
 - 客户端（Codex Desktop 等）通过 SSH Remote 在服务器上运行，读取服务器侧 `/root/.codex/` 配置。
@@ -31,18 +31,21 @@ magpie tui (tmux 持久化)  ──►  gateway http://127.0.0.1:3425
 
 | 路径 | 说明 |
 |---|---|
-| `/usr/local/bin/magpie` | magpie 主程序（v0.1.6181，2026-12-11 升级；官方安装器新位置 `/root/.local/bin/magpie`，升级后需同步到 /usr/local/bin 保持脚本路径不变） |
-| `/remote-home/cgrr_train/master_thesis/scripts/pop-ctl.sh` | **popagent-server 管理脚本（start/stop/restart/status/log/stat/peek/attach/pair）** |
-| `/root/.popagent/` | popagent 数据目录（settings.json 默认 provider、auth.json 凭据、serve/ 中继、sessions/ 会话） |
-| `/remote-home/cgrr_train/master_thesis/tmp/popagent-run-20261210-hzJnp5/pop` | popagent CLI 启动器（AppImage 解包 + 兼容 runtime，因为服务器缺 GUI 依赖） |
+| `/usr/local/bin/magpie` | magpie 主程序（**v0.1.6435**，2026-12-14 升级；官方安装器写入 `/root/.local/bin/magpie`，升级后同步到 `/usr/local/bin` 保持脚本路径不变） |
+| `/root/.local/bin/agy` | **Antigravity CLI（1.5.30，2026-12-14 原生安装）**；`~/.bashrc` 与 `~/.profile` 已追加 `/root/.local/bin` 到 `PATH` |
+| `/remote-home/cgrr_train/master_thesis/scripts/pop-ctl.sh` | **popagent-server 管理脚本（start/stop/restart/status/log/stat/peek/attach/pair；已固化代理、外部 Agent PATH 与环境变量）** |
+| `/remote-home/cgrr_train/master_thesis/scripts/pop-upgrade.sh` | **popagent CLI 升级脚本（check/download/switch/rollback；compat-runtime 加载官方 tarball，失败自动回滚）** |
+| `/root/.popagent/` | popagent 数据目录（settings.json 默认 provider、auth.json 凭据、serve/ 中继与 runtimeDefaults、sessions/ 会话） |
+| `/remote-home/cgrr_train/master_thesis/tmp/popagent-run-20261210-hzJnp5/pop` | popagent CLI 启动器（**1.1.8**，compat-runtime 加载） |
 | `/remote-home/cgrr_train/master_thesis/scripts/magpie-ctl.sh` | **管理脚本（start/stop/restart/status/peek/attach）** |
 | `/root/.config/magpie/` | magpie 配置目录（providers.json、quotas.json、routing/ 路由日志、usage.jsonl 用量） |
-| `/root/.codex/config.toml` | codex CLI/Desktop 主配置（magpie 注入行带 `# magpie:` 注释） |
-| `/root/.codex/magpie-models.json` | magpie 写给 codex 的模型目录（11 个模型，含 3 个 GLM） |
-| `/opt/node-v24.15.0-linux-x64/lib/node_modules/@openai/codex` | **Codex Desktop app-server 使用的安装（0.175.0）** |
-| `/opt/nodejs/lib/node_modules/@openai/codex` | CLI 软链接使用的安装（0.175.0），`/usr/local/bin/codex → /opt/nodejs/bin/codex` |
+| `/root/.claude/settings.json` | Claude Code 主配置（2026-12-14 已接入 magpie，默认 `zcode-glm/glm-5.3-flash[1m]`；备份见 `tmp/claude-backup-20261214/`） |
+| `/opt/nodejs/bin/claude` | Claude Code CLI（**2.1.341**） |
+| `/root/.codex/config.toml` | codex CLI/Desktop 主配置（`openai_base_url` 指向 `http://127.0.0.1:3425/backend-api/codex`，含 `# magpie:` 注释） |
+| `/opt/node-v24.15.0-linux-x64/lib/node_modules/@openai/codex` | **Codex Desktop app-server 使用的安装（0.177.4）** |
+| `/opt/nodejs/lib/node_modules/@openai/codex` | CLI 软链接使用的安装（**0.177.4**），`/usr/local/bin/codex → /opt/nodejs/bin/codex` |
 | `/root/.zcode/v2/config.json` | ZCode 客户端模型配置（provider.magpie.models） |
-| `/remote-home/cgrr_train/master_thesis/tmp/codex-upgrade-backup-20261210/` | codex 升级前备份 |
+| `/remote-home/cgrr_train/master_thesis/tmp/` | 升级/接入前备份（`codex-upgrade-backup-20261210/`、`magpie-backup-0.1.6267/`、`claude-backup-20261214/` 等） |
 
 ---
 
@@ -113,14 +116,14 @@ codex/gpt-6-luna                  499        2             0    8,047ms  (客户
 
 ## 3a. popagent-server 管理（pop-ctl.sh）
 
-popagent-server 让手机等配对设备远程使用服务器上的会话；默认模型 `openai-codex/gpt-6-luna`（ChatGPT 订阅），**必须带代理启动**（chatgpt.com 与 relay.popagent.ai 均需出海）。
+popagent-server（**pop 1.1.8**）让 Mac / iPhone 等配对设备远程驱动服务器会话，**必须带代理启动**（`chatgpt.com`、`relay.popagent.ai`、`agy` 均需出海）。
 
 ```bash
 PCTL=/remote-home/cgrr_train/master_thesis/scripts/pop-ctl.sh
 
 # 在 Mac 上远程执行：
 ssh -p 5822 root@hz.fejxc.top "$PCTL status"    # 状态（tmux/进程/socket）
-ssh -p 5822 root@hz.fejxc.top "$PCTL stat"      # 深度状态：relay/配对设备/会话列表/provider
+ssh -p 5822 root@hz.fejxc.top "$PCTL stat"      # 深度状态：relay/external agents/会话/provider
 ssh -p 5822 root@hz.fejxc.top "$PCTL log"       # 最近日志（NOTICE/ERROR）
 ssh -p 5822 root@hz.fejxc.top "$PCTL restart"
 ssh -p 5822 root@hz.fejxc.top "$PCTL pair"      # 打印新设备配对命令
@@ -129,13 +132,16 @@ ssh -p 5822 root@hz.fejxc.top "$PCTL pair"      # 打印新设备配对命令
 ssh -t -p 5822 root@hz.fejxc.top 'tmux attach -t popagent'
 ```
 
-关键事实（2026-12-11 实测）：
+关键事实（2026-12-14 实测）：
 
-- 启动器 `pop` 不是直接跑二进制：AppImage 在服务器缺 GUI 依赖，用 `pop` 脚本借 compat-runtime 的 ld-linux 启动（见 `tmp/popagent-run-20261210-hzJnp5/pop`）
-- **默认模型切换**：`pop provider use openai-codex --model gpt-6-luna`（即时生效，新会话用新模型；旧会话保持原模型）。原默认 `gpt-5.5` 已被 ChatGPT 账号淘汰（HTTP 400 model_not_in_accessible_catalog）
-- **OAuth 无浏览器登录**：`pop provider login openai-codex` 选 `2`（Device code headless）→ Mac 浏览器开 `https://auth.openai.com/codex/device` 输码。凭据含 refresh token 自动续期
-- 每次重启 relay 需 2 秒重连（路由码不变）；重启后配对设备自动恢复
-- 已知限制：容器无 bwrap 权限，pop 内沙盒命令不可用（不影响模型会话）
+- **`PATH` 与代理注入**：`pop-ctl.sh` 固定导出 `HTTPS_PROXY` / `HTTP_PROXY=http://127.0.0.1:7890` 与 `PATH="/opt/nodejs/bin:/root/.local/bin:/opt/miniconda3/bin:$PATH"`，保证非交互/tmux 下能同时发现 `claude`、`codex`、`agy`。
+- **外部 Agent 识别状态**（`pop serve status`）：
+  - `claudeCode`（`2.1.341`, `/opt/nodejs/bin/claude`）：已接 `magpie`；`serve.json` runtime 默认 `codex/gpt-6-luna`、`permissionMode=bypassPermissions`
+  - `codex`（`0.177.4`, `/opt/nodejs/bin/codex`）：已接 `magpie`；`serve.json` runtime 默认 `zcode-glm/glm-5.3-flash`、`permissionMode=full-access`
+  - `agy`（`1.5.30`, `/root/.local/bin/agy`）：2026-12-14 原生安装（仅需 `GLIBC_2.26`），已完成 Google OAuth 无浏览器登录，直连及 `pop new --chat --agent agy` 实测通过
+- **原生默认模型**：`pop` 原生模式默认 `zai-coding-cn/glm-5.3-flash`（也支持 `openai-codex/gpt-6-luna`）。
+- 每次重启 relay 需约 2 秒重连（路由码不变）；重启后配对设备自动恢复。
+- 已知限制：容器无 bwrap 权限，pop 内沙盒命令不可用（不影响模型会话）。
 
 ---
 
@@ -161,12 +167,18 @@ magpie tui
 
 ## 5. 模型列表与选择
 
-### 可用模型（gateway `/v1/models`，共 11 个）
+### 可用模型（gateway `/v1/models`，共 12 个）
 
 | Provider | 模型 | 网络 |
 |---|---|---|
 | zcode-glm | glm-5.4 / glm-5.3 / glm-5.3-flash | 国内直连 |
-| codex | gpt-5.6-luna、gpt-6-luna/sol/astra、gpt-6.1-sol/terra、gpt-6.2-sol/astra | 经代理 |
+| codex | gpt-5.6-luna、gpt-6-luna/sol/astra、gpt-6.1-sol/terra、gpt-6.2-sol/astra、gpt-6.3-astra | 经代理 |
+
+当前各 Agent 接入情况（`magpie ls`，2026-12-14）：
+- **Claude Code**：已接入 magpie，默认 `zcode-glm/glm-5.3-flash[1m]`（`effort xhigh`，`auto` 模式；`modelPicker` 含上述 12 个网关模型，支持 `magpie claude <model>` 或会话内 `/model` 切换）
+- **Codex**：已接入 magpie，当前配置 `gpt-6-luna`（`effort high`）
+- **ZCode**：`provider magpie`
+- **Antigravity CLI（`agy`）**：独立使用 Google OAuth（`agy login --no-browser`）与 `127.0.0.1:7890` 代理，目前未接管到 magpie 网关
 
 ### 切换默认模型
 
@@ -212,13 +224,13 @@ magpie-ctl.sh restart && magpie-ctl.sh status
 curl -s -H "Authorization: Bearer magpie" http://127.0.0.1:3425/v1/models | grep -o glm-5.3-flash | head -1
 ```
 
-注意：升级中断开 gateway 会断掉活跃客户端连接，选无任务时段操作；旧版本备份在 `tmp/magpie-backup-0.1.5874`。
+注意：升级中断开 gateway 会断掉活跃客户端连接，选无任务时段操作；最近一次旧版本备份在 `tmp/magpie-backup-0.1.6267/`。
 
 ---
 
 ## 7. codex CLI 版本管理
 
-- 当前版本：**0.175.0**（npm latest，2026-12-10 从 0.170.0 升级）
+- 当前版本：**0.177.4**（2026-12-14 升级；历史：0.170.0 → 0.175.0 → 0.177.4）
 - Desktop 的模型选择器依赖 CLI 的模型目录机制，版本过旧可能导致第三方模型显示异常。
 - 服务器上有**两套独立安装**，升级时都要升：
 
@@ -245,7 +257,7 @@ kill -TERM <pid>
 
 ```bash
 /opt/node-v24.15.0-linux-x64/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex --version
-# → codex-cli 0.175.0
+# → codex-cli 0.177.4
 ```
 
 ---
@@ -360,6 +372,7 @@ bash /root/wireproxy.sh check          # 验证 OpenAI HTTPS 通
 
 ### 11.5 共存与安全边界（已核实脚本逻辑）
 
+- **看门狗 DDNS 自愈（2026-12-14 修复）**：家里换公网 IP 且 DNS（阿里云免费版最低 10 分钟 TTL）尚未过期期间，`wireproxy.sh watch` 重启可能撞上旧缓存导致 `last_handshake_time_sec=0`（`none yet`）。已修复 `watch` 为 `stamp==0` 且进程存活超 `90s`（`WIREPROXY_NO_HANDSHAKE_SECS`）同样触发重启重解析，并在拉取 `/metrics` 时加 `--noproxy '*'`。
 - **看门狗不会抢端口**：`wireproxy.sh start` 有端口预检，7890 被占用时拒绝启动并保留现有服务（`Port %d is occupied; existing service was left untouched`）。不停看门狗也不会杀死 ProxyBridge，只是 watchdog.log 每 5s 留一条失败记录——所以推荐切换时顺手停掉看门狗。
 - **`.bashrc` 自启块同样幂等**：`status` 判活 + 端口预检双重保护，登录不会覆盖 ProxyBridge。
 - **必须用 HTTP 兼容入口模式**（自动模式默认，远端 7890）。若 ProxyBridge 只以「动态 SOCKS5」模式连接，远端端口是 `17890` 而非 `7890`，此时 magpie 的代理变量需临时改成对应端口（或改用 `socks5://`），否则 GPT 依旧不通。
@@ -384,6 +397,15 @@ bash /root/wireproxy.sh check          # 验证 OpenAI HTTPS 通
 | 2026-12-11 | magpie 0.1.5874 → 0.1.6181 升级 | 官方每日发版，旧版落后 250+ 小版本 | 官方脚本升级；同步 /usr/local/bin 后 restart，配置自动保留 |
 | 2026-12-11 | SSH 5822 拒绝连接约 20 分钟（13:27–13:48） | 疑似 sshd 重启/临时防护策略；期间 22 端口能建连但立即断开，主机 ping 正常 | 自行恢复；期间 magpie/gateway 不受影响（变更均已落盘） |
 | 2026-12-11 | popagent-server 死亡（12-10 06:09 起无活动） | 疑似被旧 magpie 前台实例连带终止；且 auth.json 为空、默认模型 gpt-5.5 已被 ChatGPT 淘汰 | pop-ctl.sh 重建（tmux+代理）；OAuth 设备码登录；默认模型切 gpt-6-luna，实测调用成功 |
+| 2026-12-11 | magpie 0.1.6181 → 0.1.6188 升级 | 官方当日新发版 | 同步 `/usr/local/bin/magpie` 后重启（备份 `tmp/magpie-backup-0.1.6181/`） |
+| 2026-12-13 | pop 1.1.2 → 1.1.6 → 1.1.7 升级 | 官方 Linux 包接连更新，`enroll` 命令可用 | `pop-upgrade.sh download + switch`；compat-runtime 加载，relay/会话/配对设备完整保留 |
+| 2026-12-14 | codex CLI 0.175.0 → 0.177.4 升级 | 保持服务端 CLI 与 Desktop app-server 同步 | 双路径 npm install 后杀掉旧 app-server 守护进程触发自动拉起，两端均验证 0.177.4 |
+| 2026-12-14 | magpie 0.1.6267 → 0.1.6435 升级 | 跟进官方新版本 | 官方脚本升级并同步 `/usr/local/bin/magpie`（备份 `tmp/magpie-backup-0.1.6267/`），重启后网关 12 个模型正常 |
+| 2026-12-14 | `pop serve status` 检测外部 agent 不全 / 缺失 | `pop-ctl.sh` 缺少 `/opt/nodejs/bin` 与 `/root/.local/bin` 进 `PATH` | 修复 `pop-ctl.sh` `PATH` 导出并重启 `pop serve`；`claudeCode`、`codex` 正常识别 |
+| 2026-12-14 | Claude Code 接入 magpie 网关 | 需要在 Claude Code / PopAgent 下跨 GLM 与 GPT 切换模型 | 备份 `tmp/claude-backup-20261214/` 后接入 magpie（默认 `zcode-glm/glm-5.3-flash[1m]`，`pop` `serve.json` runtimeDefaults 设 `codex/gpt-6-luna`） |
+| 2026-12-14 | 安装并验证 Antigravity CLI（`agy 1.5.30`） | 确认 Ubuntu 20.04（GLIBC 2.31）下 `agy` 仅需 `GLIBC_2.26` 可原生运行 | 安装到 `/root/.local/bin/agy` 并注入 `~/.bashrc`/`~/.profile`，`agy login --no-browser` 登录完成；直连及 `pop --agent agy` 实测通过 |
+| 2026-12-14 | pop 1.1.7 → 1.1.8 升级 | 官方发布 1.1.8 | `pop-upgrade.sh download + switch 1.1.8`，relay 与 3 个外部 agent 全部正常 |
+| 2026-12-14 | 家宽换 IP（`218.72.46.130 → 183.134.191.255`）后 `wireproxy` 卡在 `none yet` | 阿里云免费版 10 分钟 TTL 过期前看门狗重启新进程命中旧缓存致 `last_handshake_time_sec=0`，原 `/root/wireproxy.sh` 只在 `stamp>0` 时才重试，导致 DNS 刷新后永久死绑旧 IP | 修补 `/root/wireproxy.sh` 为 `stamp==0` 增加进程运行 `>90s`（`WIREPROXY_NO_HANDSHAKE_SECS`）自动重启重解析并加 `--noproxy '*'`（备份 `wireproxy.sh.bak-nohandshake-20261214`），重启 `watch` 后实测恢复 |
 
 ---
 
