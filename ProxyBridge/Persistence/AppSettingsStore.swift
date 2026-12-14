@@ -1,4 +1,5 @@
 import Foundation
+import OSLog
 
 /// 通用设置（通用设置 Tab 持久化的全部字段）。
 /// （界面语言枚举 AppLanguage 定义在 Presentation/L10n.swift。）
@@ -92,19 +93,30 @@ struct AppSettings: Codable, Equatable {
 
 /// AppSettings 的 JSON 持久化（settings.json，原子写）。
 final class AppSettingsStore: @unchecked Sendable {
-    private let fileURL: URL
-    private let queue = DispatchQueue(label: "dev.sunyun.ProxyBridge.settings")
-    /// 最近一次 load 是否遇到「文件存在但无法解析」（区别于首启无文件）。
-    private(set) var lastLoadWasCorrupted = false
+    enum LoadStatus { case normal, quarantined, quarantineFailed }
 
-    init(directoryURL: URL? = nil) {
+    private let fileURL: URL
+    private let moveItem: (URL, URL) throws -> Void
+    private let queue = DispatchQueue(label: "dev.sunyun.ProxyBridge.settings")
+    private var status = LoadStatus.normal
+    private var protectOriginal = false
+    var lastLoadStatus: LoadStatus { queue.sync { status } }
+    /// 最近一次 load 是否遇到「文件存在但无法解析」（区别于首启无文件）。
+    var lastLoadWasCorrupted: Bool { lastLoadStatus != .normal }
+
+    init(
+        directoryURL: URL? = nil,
+        moveItem: @escaping (URL, URL) throws -> Void = FileManager.default.moveItem(at:to:)
+    ) {
         let dir = directoryURL ?? ProfileRepository.defaultDirectory()
         self.fileURL = dir.appendingPathComponent("settings.json")
+        self.moveItem = moveItem
     }
 
     func load() -> AppSettings {
         queue.sync {
-            lastLoadWasCorrupted = false
+            status = .normal
+            protectOriginal = false
             guard FileManager.default.fileExists(atPath: fileURL.path) else {
                 return .defaults()
             }
@@ -113,8 +125,15 @@ final class AppSettingsStore: @unchecked Sendable {
             else {
                 // 损坏：与 profiles.json 同策略——先把原文件改名保底再回退默认值，
                 // 否则下一次 save() 会原子覆盖原文件，人工排查就失去了现场
-                lastLoadWasCorrupted = true
-                quarantineCorruptFile()
+                do {
+                    try quarantineCorruptFile()
+                    status = .quarantined
+                } catch {
+                    status = .quarantineFailed
+                    protectOriginal = true
+                    Logger(subsystem: "dev.sunyun.ProxyBridge", category: "settings")
+                        .error("settings.json 隔离失败（错误码 \((error as NSError).code)），回退默认设置并保护原文件")
+                }
                 return .defaults()
             }
             return decoded.sanitized
@@ -122,21 +141,27 @@ final class AppSettingsStore: @unchecked Sendable {
     }
 
     /// 将无法解析的 settings.json 改名保底（附时间戳 + 随机后缀防同秒碰撞）。
-    private func quarantineCorruptFile() {
+    private func quarantineCorruptFile() throws {
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let side = fileURL.deletingLastPathComponent()
             .appendingPathComponent("settings.corrupt-\(stamp)-\(UUID().uuidString.prefix(8)).json")
-        try? FileManager.default.moveItem(at: fileURL, to: side)
+        try moveItem(fileURL, side)
     }
 
     func save(_ settings: AppSettings) throws {
         try queue.sync {
+            if protectOriginal && FileManager.default.fileExists(atPath: fileURL.path) {
+                throw NSError(domain: "ProxyBridge.Settings", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "settings.json 隔离失败，为保护原文件已暂停写入。请备份并移走原文件后重试。"
+                ])
+            }
             try FileManager.default.createDirectory(
                 at: fileURL.deletingLastPathComponent(),
                 withIntermediateDirectories: true
             )
             let data = try JSONEncoder().encode(settings)
             try data.write(to: fileURL, options: [.atomic])
+            protectOriginal = false
         }
     }
 }

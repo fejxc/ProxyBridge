@@ -135,6 +135,18 @@ extension SmokeMain {
                 && settings.remoteCheckIntervalSeconds == 30 && settings.checkForUpdates
                 && settings.language == .system)
 
+        let settingsURL = sdir.appendingPathComponent("settings.json")
+        let broken = Data("{broken".utf8)
+        try? broken.write(to: settingsURL)
+        let protected = AppSettingsStore(directoryURL: sdir) { _, _ in throw CocoaError(.fileWriteNoPermission) }
+        _ = protected.load()
+        let saveRejected = (try? protected.save(.defaults())) == nil
+        check("F05b", "设置隔离失败时保护原文件", protected.lastLoadStatus == .quarantineFailed
+              && saveRejected && (try? Data(contentsOf: settingsURL)) == broken)
+        _ = store.load()
+        check("F05c", "正常隔离后恢复设置写入", store.lastLoadStatus == .quarantined
+              && (try? store.save(settings)) != nil && store.load() == settings)
+
         var stats = TCPRelay.Statistics(profileID: UUID(), sessionID: UUID())
         stats.start(port: 7890, now: 0)
         let idleInterval = stats.interval

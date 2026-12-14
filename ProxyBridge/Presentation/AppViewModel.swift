@@ -311,14 +311,14 @@ final class AppViewModel {
             // 会失踪：启动时做一次幂等恢复（应用健在时只清理暂存/备份残留）
             let recovery = DMGUpdateInstaller.recoverInterruptedSwap()
             let loadedSettings = settingsStore.load()
-            let settingsCorrupted = settingsStore.lastLoadWasCorrupted
+            let settingsStatus = settingsStore.lastLoadStatus
             profileManager.loadDocumentFromDisk()
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.finishBootstrap(
                     recovery: recovery,
                     settings: loadedSettings,
-                    settingsCorrupted: settingsCorrupted
+                    settingsStatus: settingsStatus
                 )
             }
         }
@@ -328,15 +328,19 @@ final class AppViewModel {
     private func finishBootstrap(
         recovery: (message: String, restored: Bool)?,
         settings loadedSettings: AppSettings,
-        settingsCorrupted: Bool
+        settingsStatus: AppSettingsStore.LoadStatus
     ) {
         if let recovery {
             logStore.append(raw: recovery.message, level: recovery.restored ? .warning : .error)
         }
         settings = loadedSettings
         L10n.apply(settings.language)
-        if settingsCorrupted {
-            logStore.append(raw: "settings.json 无法解析，已回退默认设置（原文件已改名隔离为 settings.corrupt-*.json，便于人工排查）", level: .error)
+        switch settingsStatus {
+        case .normal: break
+        case .quarantined:
+            logStore.append(raw: "settings.json 无法解析，已隔离为 settings.corrupt-*.json 并使用默认设置", level: .error)
+        case .quarantineFailed:
+            logStore.append(raw: "settings.json 无法隔离，已使用默认设置并暂停写入。请备份并移走原文件后重试。", level: .error)
         }
         // 装载诊断与逐条隔离计数由 ProfileManager 在主线程如实写日志
         profileManager.applyLoadedDocument()

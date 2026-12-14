@@ -49,6 +49,7 @@ final class LogStoreTests: XCTestCase {
         let settings = store.load()
         XCTAssertEqual(settings.remoteCheckIntervalSeconds, 60, "损坏 → 回退默认")
         XCTAssertTrue(store.lastLoadWasCorrupted, "损坏必须可被调用方感知（写日志）")
+        XCTAssertEqual(store.lastLoadStatus, .quarantined)
         // 损坏文件必须保底留存（改名隔离），否则下一次 save 会覆盖掉人工排查现场
         let leftovers = (try? FileManager.default.contentsOfDirectory(atPath: temp.url.path)) ?? []
         XCTAssertTrue(leftovers.contains { $0.hasPrefix("settings.corrupt-") },
@@ -62,6 +63,30 @@ final class LogStoreTests: XCTestCase {
         XCTAssertFalse(reloaded.redactLogsOnCopy)
         XCTAssertEqual(reloaded.remoteCheckIntervalSeconds, 120)
         XCTAssertFalse(store.lastLoadWasCorrupted, "正常重载不算损坏")
+    }
+
+    func testAppSettingsQuarantineFailureProtectsOriginalUntilMoved() throws {
+        let temp = TempDirectory.make()
+        defer { temp.removeAll() }
+        let file = temp.url.appendingPathComponent("settings.json")
+        let broken = Data("{broken".utf8)
+        try broken.write(to: file)
+        let store = AppSettingsStore(directoryURL: temp.url) { _, _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        XCTAssertEqual(store.load(), .defaults())
+        XCTAssertTrue(store.lastLoadWasCorrupted)
+        XCTAssertEqual(store.lastLoadStatus, .quarantineFailed)
+        XCTAssertThrowsError(try store.save(.defaults()))
+        XCTAssertEqual(try Data(contentsOf: file), broken)
+
+        try FileManager.default.moveItem(at: file, to: temp.url.appendingPathComponent("backup"))
+        try store.save(.defaults())
+        var custom = AppSettings.defaults()
+        custom.showNotifications = false
+        try store.save(custom)
+        XCTAssertEqual(store.load(), custom)
+        XCTAssertEqual(store.lastLoadStatus, .normal)
     }
 
     /// 落盘副本：live 构造写入文件、包含脱敏内容、超限轮转；内存构造不触碰磁盘。
