@@ -232,315 +232,68 @@ final class SSHTunnelCoordinator: TunnelService {
 
     // MARK: - 连接序列
 
+    /// 连接序列的阶段性结果：resolveEndpoint 的产出。
+    /// nil endpoint + 已发终态快照 = 序列提前结束（degraded/error），runSetup 直接返回。
+    private struct SetupResolution {
+        var effectiveMode: ConnectionMode
+        var selectedEndpoint: LocalProxyEndpoint?
+        var selectionReason: String?
+    }
+
+    /// 连接序列编排（原 400 行单体拆为阶段方法；行为与拆分前逐段一致）：
+    /// 端点解析 → 前置检查 → Relay → 密码 → HTTP 入口 → 启动进程 → 宽限 → 远端验证。
     private func runSetup(session: Session, configuration: TunnelConfiguration) async {
         let id = configuration.profile.id
         let profile = configuration.profile
 
         // 1) checking：动态 SOCKS5 不依赖本地代理端口；静态/自动模式沿用真实协议探测。
-        let requestedMode = profile.connectionMode
-        session.effectiveMode = requestedMode
+        session.effectiveMode = profile.connectionMode
         var snap = baseSnapshot(profileID: id, phase: .checking)
-        snap.humanReadableDetail = requestedMode == .reverseDynamic
+        snap.humanReadableDetail = profile.connectionMode == .reverseDynamic
             ? "动态 SOCKS5 模式：不需要本地代理端口，正在检查 SSH…"
-            : (requestedMode == .automatic
+            : (profile.connectionMode == .automatic
                 ? "自动模式：先验证配置的本地代理，未通过时切换动态 SOCKS5…"
                 : "正在验证本地代理…")
         session.phase = .checking
         onEvent?(.snapshot(snap))
 
-        var effectiveMode: ConnectionMode = requestedMode == .reverseDynamic ? .reverseDynamic : .staticForward
-        var selectedEndpoint: LocalProxyEndpoint?
-        var selectionReason: String?
-        if requestedMode != .reverseDynamic {
-            if let localEndpoint = configuration.localEndpoint {
-                let localOutcome = await probeLocalEndpoint(localEndpoint, credentials: session.upstreamCredential)
-                guard !Task.isCancelled, !session.userStopped else { return }
-                if localOutcome.isVerified {
-                    session.localVerified = true
-                    session.localEndpoint = localEndpoint
-                    selectedEndpoint = localEndpoint
-                } else if requestedMode == .automatic {
-                    effectiveMode = .reverseDynamic
-                    session.localVerified = nil
-                    session.localEndpoint = nil
-                    selectionReason = "本地代理入口未通过实测（\(Self.describe(outcome: localOutcome))），自动切换到动态 SOCKS5"
-                } else {
-                    finishSetup(session: session, profileID: id) {
-                        var degraded = self.baseSnapshot(profileID: id, phase: .degraded)
-                        degraded.localProxyVerified = false
-                        degraded.humanReadableDetail = "本地代理验证失败（\(Self.describe(outcome: localOutcome))）：请检查端口或改用动态 SOCKS5"
-                        session.phase = .degraded
-                        return degraded
-                    }
-                    return
-                }
-            } else if requestedMode == .automatic {
-                effectiveMode = .reverseDynamic
-                session.localVerified = nil
-                session.localEndpoint = nil
-                selectionReason = "未发现可用的本地 HTTP/SOCKS5 入口，自动切换到动态 SOCKS5"
-            } else {
-                finishSetup(session: session, profileID: id) {
-                    var degraded = self.baseSnapshot(profileID: id, phase: .degraded)
-                    degraded.localProxyVerified = nil // 未发现 ≠ 验证失败
-                    degraded.humanReadableDetail = "静态转发需要可用的本地 HTTP/SOCKS5 代理端口；请设置本地端点或改用动态 SOCKS5"
-                    session.phase = .degraded
-                    return degraded
-                }
-                return
-            }
-        } else {
-            session.localVerified = nil
-            session.localEndpoint = nil
-        }
+        guard let resolution = await resolveEndpointPhase(session: session, configuration: configuration) else { return }
+        let effectiveMode = resolution.effectiveMode
+        var selectedEndpoint = resolution.selectedEndpoint
+        let selectionReason = resolution.selectionReason
         session.effectiveMode = effectiveMode
         session.selectionReason = selectionReason
 
         // 2) 前置检查（ssh 二进制 / 密钥文件）
-        if let failure = Self.preflightFailure(profile: profile) {
-            finishSetup(session: session, profileID: id) {
-                var error = self.baseSnapshot(profileID: id, phase: .error)
-                error.humanReadableDetail = failure
-                error.failureKind = .permanent // 本地二进制/密钥配置问题：重试无意义
-                session.phase = .error
-                return error
-            }
-            return
+        guard preflightPhase(session: session) else { return }
+
+        // 3) 静态模式：本地 Relay 启动（流量统计与故障上报在此挂接）
+        let sshEndpoint: LocalProxyEndpoint?
+        switch await relayPhase(session: session, effectiveMode: effectiveMode, selectedEndpoint: selectedEndpoint) {
+        case .proceed(let endpoint): sshEndpoint = endpoint
+        case .stop: return
         }
 
-        var sshEndpoint = selectedEndpoint
-        if effectiveMode == .staticForward, let localEndpoint = selectedEndpoint, let relayFactory {
-            let relay = relayFactory.make(profileID: id)
-            session.relay = relay
-            session.trafficID = relay.sessionID
-            trafficGenerations[id] = relay.sessionID
-            trafficSequences[id] = 0
-            onEvent?(.traffic(TrafficSnapshot(profileID: id, sessionID: relay.sessionID)))
-            relay.onStatistics = { [weak self] value in
-                Task { @MainActor [weak self] in
-                    guard let self, self.trafficGenerations[id] == value.sessionID else { return }
-                    guard value.sequence >= (self.trafficSequences[id] ?? 0) else { return }
-                    self.trafficSequences[id] = value.sequence
-                    self.onEvent?(.traffic(value))
-                    if !value.isRunning, self.trafficGenerations[id] == value.sessionID {
-                        self.trafficGenerations[id] = nil; self.trafficSequences[id] = nil
-                    }
-                }
-            }
-            let trafficID = relay.sessionID
-            relay.onFailure = { [weak self] detail, kind in
-                Task { @MainActor [weak self] in self?.relayFailed(profileID: id, trafficID: trafficID, detail: detail, kind: kind) }
-            }
-            do {
-                let port = try await relay.start(port: UInt16(profile.relayPort ?? 0), target: localEndpoint)
-                guard !Task.isCancelled, !session.userStopped else { relay.stop(); return }
-                sshEndpoint = LocalProxyEndpoint(host: "127.0.0.1", port: Int(port), protocol: localEndpoint.protocol, origin: .manual)
-            } catch {
-                relay.stop()
-                guard !Task.isCancelled, !session.userStopped else { return }
-                finishSetup(session: session, profileID: id) {
-                    session.phase = .error
-                    var failure = self.baseSnapshot(profileID: id, phase: .error)
-                    failure.humanReadableDetail = "本地 Relay 无法启动（端口可能被占用）：\(error.localizedDescription)"
-                    failure.failureKind = .localRelayConflict // 启动失败多为端口被占：限时重试窗口
-                    return failure
-                }
-                return
-            }
-        }
-
-        // 3) connecting：密码模式先取得密码（钥匙串 → 会话内记忆 → 请求 UI 输入），
+        // 4) connecting：密码模式先取得密码（钥匙串 → 会话内记忆 → 请求 UI 输入），
         //    再启动 ssh——密码经 SSH_ASKPASS helper 交付（force 模式，无 PTY、
         //    无提示词刮取；等待输入发生在进程启动前，不再有 ssh 挂在提示上空转）。
+        //    密码模式：nil = 已发终态快照或会话已停/取消，必须返回；
+        //    非密码模式：恒为成功（无凭据装置），继续后续阶段。
         var askpass: SSHAskpassCredential?
         if profile.authMode == .password {
-            var password = session.password // 会话内记忆（自动重连预填）
-            if password == nil || password!.isEmpty, profile.rememberPassword {
-                password = secrets.load(for: id) // 已记住的密码（钥匙串）：不打扰用户
-            }
-            if password == nil || password!.isEmpty {
-                var prompting = baseSnapshot(profileID: id, phase: .connecting)
-                prompting.localProxyVerified = session.localVerified
-                prompting.humanReadableDetail = profile.rememberPassword
-                    ? "等待输入 SSH 密码…（已记住的密码不可用，将重新询问）"
-                    : "等待输入 SSH 密码…（勾选「记住」可存入本机钥匙串）"
-                session.phase = .connecting
-                onEvent?(.snapshot(prompting))
-                onEvent?(.passwordPromptRequested(profileID: id))
-
-                // 轮询等待 UI 输入（90 秒超时，绝不无限挂起）
-                let waitDeadline = Date().addingTimeInterval(90)
-                while (session.password == nil || session.password!.isEmpty) && Date() < waitDeadline {
-                    if session.userStopped || Task.isCancelled { return }
-                    try? await Task.sleep(nanoseconds: 200_000_000)
-                }
-                // 断开/取消优先于超时判定：断开路径已发 idle 终态并清理监听器，
-                // 这里若再发「超时」错误快照，会把已断开（或重连中）的状态翻回失败
-                guard !session.userStopped, !Task.isCancelled else { return }
-                guard let entered = session.password, !entered.isEmpty else {
-                    session.password = nil
-                    // Relay 已在第 2 步启动：超时放弃必须一并释放（其余资源此刻
-                    // 尚未创建，统一走清理路径保证未来新增资源不在此处泄漏）
-                    teardownSessionResources(session, terminateProcess: false)
-                    finishSetup(session: session, profileID: id) {
-                        session.phase = .error
-                        var errorState = self.baseSnapshot(profileID: id, phase: .error)
-                        errorState.humanReadableDetail = "等待密码输入超时（90 秒）：已取消本次连接，请重新点「连接」"
-                        errorState.failureKind = .permanent // 用户未响应：不自动重试
-                        return errorState
-                    }
-                    return
-                }
-                password = entered
-            }
-            session.password = password
-            sessionPasswords[id] = password // 会话内记忆：后续自动重连复用
-            guard let entered = password, let credential = SSHAskpassCredential(password: entered) else {
-                teardownSessionResources(session, terminateProcess: false) // 凭据装置创建失败：释放已启动的资源
-                finishSetup(session: session, profileID: id) {
-                    session.phase = .error
-                    var errorState = self.baseSnapshot(profileID: id, phase: .error)
-                    errorState.humanReadableDetail = "无法准备 SSH 密码凭据（临时目录不可写）"
-                    errorState.failureKind = .permanent // 本地环境问题：不自动重试
-                    return errorState
-                }
-                return
-            }
+            guard let credential = await credentialPhase(session: session) else { return }
             askpass = credential
-            session.askpass = credential
         }
 
-        // 3a) HTTP 兼容入口（Mac 侧监听，远端零依赖）：必须在 ssh 启动前确定
+        // 5) HTTP 兼容入口（Mac 侧监听，远端零依赖）：必须在 ssh 启动前确定
         // 本地监听端口，才能把附加 -R 转发写进命令。静态模式按实测上游协议
         // 选 pipe/socks5 翻译；动态模式用直连（与动态 SOCKS5 的 Mac 出站语义一致）。
-        var httpEntryPort: UInt16?
-        if profile.httpAdapterEnabled, let httpEntryFactory {
-            let entry = httpEntryFactory.make()
-            // 监听器启动成功后死亡（端口被抢/系统回收）此前无上报通道，最长静默
-            // 一个健康检查周期——对齐主 Relay 的 onFailure 语义，死后立即如实降级
-            entry.onFailure = { [weak self] detail in
-                Task { @MainActor [weak self] in
-                    self?.httpEntryListenerFailed(profileID: id, detail: detail)
-                }
-            }
-            let entryMode: HTTPEntryMode
-            switch effectiveMode {
-            case .staticForward:
-                guard let localEndpoint = selectedEndpoint else {
-                    entry.stop()
-                    break
-                }
-                switch localEndpoint.protocol {
-                case .http, .mixed:
-                    // 带认证的 HTTP/Mixed 上游走 CONNECT 代答；无认证维持零解析管道
-                    if let credential = session.upstreamCredential {
-                        entryMode = .httpConnect(localEndpoint, credential)
-                    } else {
-                        entryMode = .pipe(localEndpoint)
-                    }
-                case .socks5: entryMode = .socks5(localEndpoint, credentials: session.upstreamCredential)
-                }
-                do {
-                    let port = try await entry.start(port: 0, mode: entryMode)
-                    httpEntryPort = port
-                    session.httpEntry = entry
-                    session.httpEntryPort = port
-                    session.httpAdapterStatus = .running
-                    session.httpAdapterDetail = "HTTP 兼容入口已启动（应用内实现，远端零依赖）"
-                } catch {
-                    entry.stop()
-                    session.httpAdapterStatus = .unavailable
-                    session.httpAdapterVerified = false
-                    session.httpAdapterDetail = "HTTP 兼容入口无法启动（\(error.localizedDescription)）；主转发不受影响"
-                }
-            case .reverseDynamic:
-                do {
-                    let port = try await entry.start(port: 0, mode: .direct)
-                    httpEntryPort = port
-                    session.httpEntry = entry
-                    session.httpEntryPort = port
-                    session.httpAdapterStatus = .running
-                    session.httpAdapterDetail = "HTTP 兼容入口已启动（应用内实现，远端零依赖）"
-                } catch {
-                    entry.stop()
-                    session.httpAdapterStatus = .unavailable
-                    session.httpAdapterVerified = false
-                    session.httpAdapterDetail = "HTTP 兼容入口无法启动（\(error.localizedDescription)）；动态 SOCKS5 不受影响"
-                }
-            case .automatic:
-                break
-            }
-        }
+        let httpEntryPort = await httpEntryPhase(session: session, effectiveMode: effectiveMode, selectedEndpoint: selectedEndpoint)
 
-        var connecting = baseSnapshot(profileID: id, phase: .connecting)
-        connecting.localProxyVerified = session.localVerified
-        connecting.selectionReason = selectionReason
-        connecting.humanReadableDetail = effectiveMode == .reverseDynamic
-            ? "正在建立 SSH 反向动态 SOCKS5（Linux 127.0.0.1:\(profile.remoteSocksPort)）…\(selectionReason.map { "\n\($0)" } ?? "")"
-            : "正在建立 SSH 静态反向转发…"
-        session.phase = .connecting
-        onEvent?(.snapshot(connecting))
+        // 6) 启动 ssh 进程并等待宽限期（认证/转发在窗口内完成）
+        guard await launchProcessPhase(session: session, effectiveMode: effectiveMode, sshEndpoint: sshEndpoint, httpEntryPort: httpEntryPort, askpass: askpass) else { return }
 
-        let args = SSHCommandBuilder.arguments(
-            profile: profile,
-            mode: effectiveMode,
-            localEndpoint: sshEndpoint,
-            httpEntryLocalPort: httpEntryPort
-        )
-        let handle = processFactory.make(
-            arguments: args,
-            environment: SSHProcessLauncher.sshEnvironment(credential: askpass)
-        )
-        session.handle = handle
-        let sessionID = id
-        handle.onExit = { [weak self, weak handle] code in
-            Task { @MainActor [weak self, weak handle] in
-                guard let self, let handle, self.sessions[sessionID]?.handle === handle else { return }
-                self.handleProcessExit(profileID: sessionID, exitCode: code)
-            }
-        }
-        do {
-            try handle.start()
-        } catch {
-            teardownSessionResources(session, terminateProcess: false)
-            finishSetup(session: session, profileID: id) {
-                var errorState = self.baseSnapshot(profileID: id, phase: .error)
-                errorState.humanReadableDetail = "无法启动 SSH 进程：\(error.localizedDescription)"
-                errorState.failureKind = .permanent // 进程无法拉起：不自动重试
-                session.phase = .error
-                return errorState
-            }
-            return
-        }
-
-        // 4) 宽限期：认证与转发在此窗口内完成；进程退出 → 分类
-        //（转发失败/认证/网络；错密码经 NumberOfPasswordPrompts=1 快速失败）
-        var waited = 0.0
-        while waited < graceSeconds {
-            if session.userStopped || Task.isCancelled { return }
-            if handle.exitCode != nil {
-                return // 退出路径由 handleProcessExit 处理并发出终态
-            }
-            try? await Task.sleep(nanoseconds: 100_000_000)
-            waited += 0.1
-        }
-        guard !session.userStopped, !Task.isCancelled, handle.isRunning else { return }
-        // 认证已通过（ExitOnForwardFailure 下进程存活即转发已建立 ⇒ 认证完成）：
-        // 「记住」此刻才写钥匙串——错密码路径（进程退出）永远走不到这里
-        if session.rememberPasswordRequested, let password = session.password {
-            session.rememberPasswordRequested = false
-            if !secrets.save(password, for: id) {
-                // 保存失败：KeychainStore 已留 OSLog；界面在下次连接时会因
-                // 钥匙串无记录重新询问（rememberPassword 标志与实际状态偏差可自愈）
-            }
-        }
-        // 凭据文件销毁时机：不能按宽限期猜——高延迟链路（TCP 连接本身可合法
-        // 耗时 ConnectTimeout=10 秒）在宽限期结束时认证可能尚未开始，此刻销毁
-        // 会让 askpass 读到空串、认证失败，还会误清钥匙串记住的密码。改为在
-        // 首次远端验证结束后销毁（转发已建立 ⇒ 认证必然完成）；进程退出、断开、
-        // 认证被拒等路径仍即刻销毁，崩溃残留由 >1 小时清扫兜底。
-
-        // 5) 转发已建立（ExitOnForwardFailure 保证），进行远端端到端验证
+        // 7) 转发已建立（ExitOnForwardFailure 保证），进行远端端到端验证
         var verifying = baseSnapshot(profileID: id, phase: .connecting)
         verifying.localProxyVerified = session.localVerified
         verifying.sshProcessRunning = true
@@ -607,6 +360,322 @@ final class SSHTunnelCoordinator: TunnelService {
             session.phase = .degraded
         }
         finishSetup(session: session, profileID: id, emitting: { finalSnap })
+    }
+
+    // MARK: - runSetup 阶段方法
+
+    /// 阶段 1：端点解析（本地代理探测/自动回退判定）。
+    /// 返回 nil = 已发终态快照（degraded）或会话已停/取消，runSetup 应直接返回。
+    private func resolveEndpointPhase(session: Session, configuration: TunnelConfiguration) async -> SetupResolution? {
+        let id = configuration.profile.id
+        let requestedMode = configuration.profile.connectionMode
+        var effectiveMode: ConnectionMode = requestedMode == .reverseDynamic ? .reverseDynamic : .staticForward
+        var selectedEndpoint: LocalProxyEndpoint?
+        var selectionReason: String?
+        if requestedMode != .reverseDynamic {
+            if let localEndpoint = configuration.localEndpoint {
+                let localOutcome = await probeLocalEndpoint(localEndpoint, credentials: session.upstreamCredential)
+                guard !Task.isCancelled, !session.userStopped else { return nil }
+                if localOutcome.isVerified {
+                    session.localVerified = true
+                    session.localEndpoint = localEndpoint
+                    selectedEndpoint = localEndpoint
+                } else if requestedMode == .automatic {
+                    effectiveMode = .reverseDynamic
+                    session.localVerified = nil
+                    session.localEndpoint = nil
+                    selectionReason = "本地代理入口未通过实测（\(Self.describe(outcome: localOutcome))），自动切换到动态 SOCKS5"
+                } else {
+                    finishSetup(session: session, profileID: id) {
+                        var degraded = self.baseSnapshot(profileID: id, phase: .degraded)
+                        degraded.localProxyVerified = false
+                        degraded.humanReadableDetail = "本地代理验证失败（\(Self.describe(outcome: localOutcome))）：请检查端口或改用动态 SOCKS5"
+                        session.phase = .degraded
+                        return degraded
+                    }
+                    return nil
+                }
+            } else if requestedMode == .automatic {
+                effectiveMode = .reverseDynamic
+                session.localVerified = nil
+                session.localEndpoint = nil
+                selectionReason = "未发现可用的本地 HTTP/SOCKS5 入口，自动切换到动态 SOCKS5"
+            } else {
+                finishSetup(session: session, profileID: id) {
+                    var degraded = self.baseSnapshot(profileID: id, phase: .degraded)
+                    degraded.localProxyVerified = nil // 未发现 ≠ 验证失败
+                    degraded.humanReadableDetail = "静态转发需要可用的本地 HTTP/SOCKS5 代理端口；请设置本地端点或改用动态 SOCKS5"
+                    session.phase = .degraded
+                    return degraded
+                }
+                return nil
+            }
+        } else {
+            session.localVerified = nil
+            session.localEndpoint = nil
+        }
+        return SetupResolution(effectiveMode: effectiveMode, selectedEndpoint: selectedEndpoint, selectionReason: selectionReason)
+    }
+
+    /// 阶段 2：前置检查（ssh 二进制 / 密钥文件）。返回 false = 已发终态，应返回。
+    private func preflightPhase(session: Session) -> Bool {
+        let id = session.profile!.id
+        if let failure = Self.preflightFailure(profile: session.profile!) {
+            finishSetup(session: session, profileID: id) {
+                var error = self.baseSnapshot(profileID: id, phase: .error)
+                error.humanReadableDetail = failure
+                error.failureKind = .permanent // 本地二进制/密钥配置问题：重试无意义
+                session.phase = .error
+                return error
+            }
+            return false
+        }
+        return true
+    }
+
+    /// 阶段 3 的结果：继续（携带 ssh 实际使用的端点）或终止（已发终态/会话已停）。
+    private enum RelayPhaseResult {
+        case proceed(LocalProxyEndpoint?)
+        case stop
+    }
+
+    /// 阶段 3：静态模式的本地 Relay 启动。非静态模式/无 Relay 工厂时直接
+    /// proceed（端点沿用解析结果）；启动失败 = stop（已发终态快照）。
+    private func relayPhase(session: Session, effectiveMode: ConnectionMode, selectedEndpoint: LocalProxyEndpoint?) async -> RelayPhaseResult {
+        let id = session.profile!.id
+        let profile = session.profile!
+        guard effectiveMode == .staticForward, let localEndpoint = selectedEndpoint, let relayFactory else {
+            return .proceed(selectedEndpoint)
+        }
+        let relay = relayFactory.make(profileID: id)
+        session.relay = relay
+        session.trafficID = relay.sessionID
+        trafficGenerations[id] = relay.sessionID
+        trafficSequences[id] = 0
+        onEvent?(.traffic(TrafficSnapshot(profileID: id, sessionID: relay.sessionID)))
+        relay.onStatistics = { [weak self] value in
+            Task { @MainActor [weak self] in
+                guard let self, self.trafficGenerations[id] == value.sessionID else { return }
+                guard value.sequence >= (self.trafficSequences[id] ?? 0) else { return }
+                self.trafficSequences[id] = value.sequence
+                self.onEvent?(.traffic(value))
+                if !value.isRunning, self.trafficGenerations[id] == value.sessionID {
+                    self.trafficGenerations[id] = nil; self.trafficSequences[id] = nil
+                }
+            }
+        }
+        let trafficID = relay.sessionID
+        relay.onFailure = { [weak self] detail, kind in
+            Task { @MainActor [weak self] in self?.relayFailed(profileID: id, trafficID: trafficID, detail: detail, kind: kind) }
+        }
+        do {
+            let port = try await relay.start(port: UInt16(profile.relayPort ?? 0), target: localEndpoint)
+            guard !Task.isCancelled, !session.userStopped else { relay.stop(); return .stop }
+            return .proceed(LocalProxyEndpoint(host: "127.0.0.1", port: Int(port), protocol: localEndpoint.protocol, origin: .manual))
+        } catch {
+            relay.stop()
+            guard !Task.isCancelled, !session.userStopped else { return .stop }
+            finishSetup(session: session, profileID: id) {
+                session.phase = .error
+                var failure = self.baseSnapshot(profileID: id, phase: .error)
+                failure.humanReadableDetail = "本地 Relay 无法启动（端口可能被占用）：\(error.localizedDescription)"
+                failure.failureKind = .localRelayConflict // 启动失败多为端口被占：限时重试窗口
+                return failure
+            }
+            return .stop
+        }
+    }
+
+    /// 阶段 4：密码模式凭据获取（钥匙串 → 会话内记忆 → UI 输入）。
+    /// 返回 askpass 装置；nil = 已发终态或会话已停，应返回。
+    private func credentialPhase(session: Session) async -> SSHAskpassCredential? {
+        let id = session.profile!.id
+        let profile = session.profile!
+        guard profile.authMode == .password else { return nil }
+        var password = session.password // 会话内记忆（自动重连预填）
+        if password == nil || password!.isEmpty, profile.rememberPassword {
+            password = secrets.load(for: id) // 已记住的密码（钥匙串）：不打扰用户
+        }
+        if password == nil || password!.isEmpty {
+            var prompting = baseSnapshot(profileID: id, phase: .connecting)
+            prompting.localProxyVerified = session.localVerified
+            prompting.humanReadableDetail = profile.rememberPassword
+                ? "等待输入 SSH 密码…（已记住的密码不可用，将重新询问）"
+                : "等待输入 SSH 密码…（勾选「记住」可存入本机钥匙串）"
+            session.phase = .connecting
+            onEvent?(.snapshot(prompting))
+            onEvent?(.passwordPromptRequested(profileID: id))
+
+            // 轮询等待 UI 输入（90 秒超时，绝不无限挂起）
+            let waitDeadline = Date().addingTimeInterval(90)
+            while (session.password == nil || session.password!.isEmpty) && Date() < waitDeadline {
+                if session.userStopped || Task.isCancelled { return nil }
+                try? await Task.sleep(nanoseconds: 200_000_000)
+            }
+            // 断开/取消优先于超时判定：断开路径已发 idle 终态并清理监听器，
+            // 这里若再发「超时」错误快照，会把已断开（或重连中）的状态翻回失败
+            guard !session.userStopped, !Task.isCancelled else { return nil }
+            guard let entered = session.password, !entered.isEmpty else {
+                session.password = nil
+                // Relay 已在前一阶段启动：超时放弃必须一并释放（其余资源此刻
+                // 尚未创建，统一走清理路径保证未来新增资源不在此处泄漏）
+                teardownSessionResources(session, terminateProcess: false)
+                finishSetup(session: session, profileID: id) {
+                    session.phase = .error
+                    var errorState = self.baseSnapshot(profileID: id, phase: .error)
+                    errorState.humanReadableDetail = "等待密码输入超时（90 秒）：已取消本次连接，请重新点「连接」"
+                    errorState.failureKind = .permanent // 用户未响应：不自动重试
+                    return errorState
+                }
+                return nil
+            }
+            password = entered
+        }
+        session.password = password
+        sessionPasswords[id] = password // 会话内记忆：后续自动重连复用
+        guard let entered = password, let credential = SSHAskpassCredential(password: entered) else {
+            teardownSessionResources(session, terminateProcess: false) // 凭据装置创建失败：释放已启动的资源
+            finishSetup(session: session, profileID: id) {
+                session.phase = .error
+                var errorState = self.baseSnapshot(profileID: id, phase: .error)
+                errorState.humanReadableDetail = "无法准备 SSH 密码凭据（临时目录不可写）"
+                errorState.failureKind = .permanent // 本地环境问题：不自动重试
+                return errorState
+            }
+            return nil
+        }
+        session.askpass = credential
+        return credential
+    }
+
+    /// 阶段 5：HTTP 兼容入口启动（必须在 ssh 启动前确定本地监听端口）。
+    /// 返回附加 -R 转发用的本地端口；nil = 未启用/启动失败（主路径不受影响）。
+    private func httpEntryPhase(session: Session, effectiveMode: ConnectionMode, selectedEndpoint: LocalProxyEndpoint?) async -> UInt16? {
+        let id = session.profile!.id
+        let profile = session.profile!
+        guard profile.httpAdapterEnabled, let httpEntryFactory else { return nil }
+        let entry = httpEntryFactory.make()
+        // 监听器启动成功后死亡（端口被抢/系统回收）此前无上报通道，最长静默
+        // 一个健康检查周期——对齐主 Relay 的 onFailure 语义，死后立即如实降级
+        entry.onFailure = { [weak self] detail in
+            Task { @MainActor [weak self] in
+                self?.httpEntryListenerFailed(profileID: id, detail: detail)
+            }
+        }
+        let entryMode: HTTPEntryMode?
+        switch effectiveMode {
+        case .staticForward:
+            guard let localEndpoint = selectedEndpoint else {
+                entry.stop()
+                return nil
+            }
+            switch localEndpoint.protocol {
+            case .http, .mixed:
+                // 带认证的 HTTP/Mixed 上游走 CONNECT 代答；无认证维持零解析管道
+                if let credential = session.upstreamCredential {
+                    entryMode = .httpConnect(localEndpoint, credential)
+                } else {
+                    entryMode = .pipe(localEndpoint)
+                }
+            case .socks5: entryMode = .socks5(localEndpoint, credentials: session.upstreamCredential)
+            }
+        case .reverseDynamic:
+            entryMode = .direct
+        case .automatic:
+            entry.stop()
+            return nil
+        }
+        guard let mode = entryMode else { entry.stop(); return nil }
+        do {
+            let port = try await entry.start(port: 0, mode: mode)
+            session.httpEntry = entry
+            session.httpEntryPort = port
+            session.httpAdapterStatus = .running
+            session.httpAdapterDetail = "HTTP 兼容入口已启动（应用内实现，远端零依赖）"
+            return port
+        } catch {
+            entry.stop()
+            session.httpAdapterStatus = .unavailable
+            session.httpAdapterVerified = false
+            session.httpAdapterDetail = effectiveMode == .reverseDynamic
+                ? "HTTP 兼容入口无法启动（\(error.localizedDescription)）；动态 SOCKS5 不受影响"
+                : "HTTP 兼容入口无法启动（\(error.localizedDescription)）；主转发不受影响"
+            return nil
+        }
+    }
+
+    /// 阶段 6：启动 ssh 进程并等待宽限期。返回 false = 已发终态/进程退出/会话已停，应返回。
+    private func launchProcessPhase(session: Session, effectiveMode: ConnectionMode, sshEndpoint: LocalProxyEndpoint?, httpEntryPort: UInt16?, askpass: SSHAskpassCredential?) async -> Bool {
+        let id = session.profile!.id
+        let profile = session.profile!
+        var connecting = baseSnapshot(profileID: id, phase: .connecting)
+        connecting.localProxyVerified = session.localVerified
+        connecting.selectionReason = session.selectionReason
+        connecting.humanReadableDetail = effectiveMode == .reverseDynamic
+            ? "正在建立 SSH 反向动态 SOCKS5（Linux 127.0.0.1:\(profile.remoteSocksPort)）…\(session.selectionReason.map { "\n\($0)" } ?? "")"
+            : "正在建立 SSH 静态反向转发…"
+        session.phase = .connecting
+        onEvent?(.snapshot(connecting))
+
+        let args = SSHCommandBuilder.arguments(
+            profile: profile,
+            mode: effectiveMode,
+            localEndpoint: sshEndpoint,
+            httpEntryLocalPort: httpEntryPort
+        )
+        let handle = processFactory.make(
+            arguments: args,
+            environment: SSHProcessLauncher.sshEnvironment(credential: askpass)
+        )
+        session.handle = handle
+        let sessionID = id
+        handle.onExit = { [weak self, weak handle] code in
+            Task { @MainActor [weak self, weak handle] in
+                guard let self, let handle, self.sessions[sessionID]?.handle === handle else { return }
+                self.handleProcessExit(profileID: sessionID, exitCode: code)
+            }
+        }
+        do {
+            try handle.start()
+        } catch {
+            teardownSessionResources(session, terminateProcess: false)
+            finishSetup(session: session, profileID: id) {
+                var errorState = self.baseSnapshot(profileID: id, phase: .error)
+                errorState.humanReadableDetail = "无法启动 SSH 进程：\(error.localizedDescription)"
+                errorState.failureKind = .permanent // 进程无法拉起：不自动重试
+                session.phase = .error
+                return errorState
+            }
+            return false
+        }
+
+        // 宽限期：认证与转发在此窗口内完成；进程退出 → 分类
+        //（转发失败/认证/网络；错密码经 NumberOfPasswordPrompts=1 快速失败）
+        var waited = 0.0
+        while waited < graceSeconds {
+            if session.userStopped || Task.isCancelled { return false }
+            if handle.exitCode != nil {
+                return false // 退出路径由 handleProcessExit 处理并发出终态
+            }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            waited += 0.1
+        }
+        guard !session.userStopped, !Task.isCancelled, handle.isRunning else { return false }
+        // 认证已通过（ExitOnForwardFailure 下进程存活即转发已建立 ⇒ 认证完成）：
+        // 「记住」此刻才写钥匙串——错密码路径（进程退出）永远走不到这里
+        if session.rememberPasswordRequested, let password = session.password {
+            session.rememberPasswordRequested = false
+            if !secrets.save(password, for: id) {
+                // 保存失败：KeychainStore 已留 OSLog；界面在下次连接时会因
+                // 钥匙串无记录重新询问（rememberPassword 标志与实际状态偏差可自愈）
+            }
+        }
+        // 凭据文件销毁时机：不能按宽限期猜——高延迟链路（TCP 连接本身可合法
+        // 耗时 ConnectTimeout=10 秒）在宽限期结束时认证可能尚未开始，此刻销毁
+        // 会让 askpass 读到空串、认证失败，还会误清钥匙串记住的密码。改为在
+        // 首次远端验证结束后销毁（转发已建立 ⇒ 认证必然完成）；进程退出、断开、
+        // 认证被拒等路径仍即刻销毁，崩溃残留由 >1 小时清扫兜底。
+        return true
     }
 
     /// 健康检查：复核本地 + 远端（带冷却与并发锁），只影响 connected/degraded。
