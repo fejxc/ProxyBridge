@@ -40,42 +40,66 @@ final class DMGUpdateInstaller: UpdateInstalling {
 
     // MARK: - 下载（流式落盘 + delegate 进度）
 
-    /// downloadTask delegate：把系统下载进度桥接为回调（下载到系统临时文件再移动）。
-    private final class ProgressDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
-        let handler: @Sendable (Double) -> Void
-        init(handler: @escaping @Sendable (Double) -> Void) { self.handler = handler }
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
-                        totalBytesExpectedToWrite: Int64) {
-            guard totalBytesExpectedToWrite > 0 else { return }
-            handler(Double(totalBytesWritten) / Double(totalBytesExpectedToWrite))
+    /// 异步 download(for:) 自行处理下载完成，进度从创建的 task 获取。
+    private final class ProgressDelegate: NSObject, URLSessionTaskDelegate {
+        let reporter: DownloadProgress
+        init(reporter: DownloadProgress) { self.reporter = reporter }
+        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+            Task { @MainActor [reporter] in reporter.observe(task.progress) }
         }
-        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
-                        didFinishDownloadingTo location: URL) {}
     }
 
     func download(url: URL, progress: @escaping (Double) -> Void) async -> URL? {
-        let box = ProgressBox()
-        box.progress = { value in progress(value) }
-        let delegate = ProgressDelegate { value in box.progress?(value) }
-        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
+        let reporter = DownloadProgress(progress)
+        let delegate = ProgressDelegate(reporter: reporter)
+        var destination: URL?
+        defer { reporter.finish(success: destination != nil) }
         do {
-            let (tempURL, response) = try await session.download(for: URLRequest(url: url))
+            let (tempURL, response) = try await session.download(for: URLRequest(url: url), delegate: delegate)
             guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
-            let destination = FileManager.default.temporaryDirectory
-                .appendingPathComponent("ProxyBridge-update-\(Int(Date().timeIntervalSince1970)).dmg")
-            try? FileManager.default.removeItem(at: destination)
-            try FileManager.default.moveItem(at: tempURL, to: destination)
-            progress(1)
+            destination = try Self.moveDownload(tempURL)
             return destination
         } catch {
             return nil
         }
     }
 
-    private final class ProgressBox: @unchecked Sendable {
-        var progress: (@Sendable (Double) -> Void)?
+    /// 同秒完成的下载各自持有独立路径。即使目标已存在也只让移动失败，不能删除别的下载。
+    static func moveDownload(_ source: URL, to directory: URL = FileManager.default.temporaryDirectory) throws -> URL {
+        let destination = directory.appendingPathComponent("ProxyBridge-update-\(UUID().uuidString).dmg")
+        try FileManager.default.moveItem(at: source, to: destination)
+        return destination
+    }
+
+    /// delegate 可能在完成后仍有待处理的进度任务。仅在主执行器调用和清空回调。
+    @MainActor
+    final class DownloadProgress {
+        private var progress: ((Double) -> Void)?
+        private var lastValue: Double = 0
+        private var observation: NSKeyValueObservation?
+
+        init(_ progress: @escaping (Double) -> Void) { self.progress = progress }
+
+        func observe(_ taskProgress: Progress) {
+            guard progress != nil else { return }
+            observation = taskProgress.observe(\.fractionCompleted, options: [.initial, .new]) { [weak self] _, change in
+                guard let value = change.newValue else { return }
+                Task { @MainActor in self?.report(value) }
+            }
+        }
+
+        func report(_ value: Double) {
+            guard let progress, value > lastValue, value < 1 else { return }
+            lastValue = value
+            progress(value)
+        }
+
+        func finish(success: Bool) {
+            observation = nil
+            let callback = progress
+            progress = nil
+            if success { callback?(1) }
+        }
     }
 
     // MARK: - 校验

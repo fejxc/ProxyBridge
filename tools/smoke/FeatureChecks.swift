@@ -90,6 +90,31 @@ extension SmokeMain {
               trust.trust(records) && trust.trust(records)
                 && ((try? String(contentsOf: file, encoding: .utf8)) ?? "").split(separator: "\n").count == 2)
 
+        do {
+            let source = dir.appendingPathComponent("download")
+            try Data([1]).write(to: source)
+            let first = try DMGUpdateInstaller.moveDownload(source, to: dir)
+            try Data([2]).write(to: source)
+            let second = try DMGUpdateInstaller.moveDownload(source, to: dir)
+            check("UP01", "同秒完成的两个更新保留各自的文件", first != second
+                  && (try? Data(contentsOf: first)) == Data([1]) && (try? Data(contentsOf: second)) == Data([2]))
+        } catch { check("UP01", "移动临时下载", false) }
+        for success in [true, false] {
+            var values: [Double] = []
+            let progress = Progress(totalUnitCount: 4)
+            let reporter = DMGUpdateInstaller.DownloadProgress { values.append($0) }
+            reporter.observe(progress)
+            await Task.detached { progress.completedUnitCount = 2 }.value
+            let received = await waitSmokeUntil { values == [0.5] }
+            reporter.report(0.3)
+            reporter.report(1)
+            reporter.finish(success: success)
+            reporter.report(0.8)
+            reporter.finish(success: true)
+            check(success ? "UP02" : "UP03", "下载进度单调且仅在文件保存成功后完成",
+                  received && values == (success ? [0.5, 1] : [0.5]))
+        }
+
         // F03 版本比较（不误报）
         check("F03", "语义化版本比较：1.10.0>1.9.0、相同不报、畸形不报",
               Version.isNewer(candidate: "1.10.0", current: "1.9.0")

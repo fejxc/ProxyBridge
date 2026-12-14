@@ -1027,6 +1027,40 @@ final class AppViewModelFeatureTests: XCTestCase {
         XCTAssertFalse(LocalOrphanSweeper.isOrphan(pid: ProcessInfo.processInfo.processIdentifier, uid: getuid()))
     }
 
+    func testUpdateDownloadsKeepSeparateTemporaryFiles() throws {
+        let temp = TempDirectory.make()
+        defer { temp.removeAll() }
+        let first = temp.url.appendingPathComponent("first")
+        let second = temp.url.appendingPathComponent("second")
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: second)
+        let a = try DMGUpdateInstaller.moveDownload(first, to: temp.url)
+        let b = try DMGUpdateInstaller.moveDownload(second, to: temp.url)
+        XCTAssertNotEqual(a, b)
+        XCTAssertEqual(a.pathExtension, "dmg")
+        XCTAssertEqual(try Data(contentsOf: a), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: b), Data([2]))
+    }
+
+    func testUpdateProgressOnlyCompletesAfterSuccessfulMoveAndIgnoresLateEvents() async {
+        for success in [true, false] {
+            var values: [Double] = []
+            let reporter = DMGUpdateInstaller.DownloadProgress { values.append($0) }
+            let progress = Progress(totalUnitCount: 4)
+            reporter.observe(progress)
+            await Task.detached { progress.completedUnitCount = 2 }.value
+            let received = await waitUntilMain { values == [0.5] }
+            XCTAssertTrue(received)
+            reporter.report(0.25)
+            reporter.report(1)
+            XCTAssertEqual(values, [0.5])
+            reporter.finish(success: success)
+            reporter.report(0.75)
+            reporter.finish(success: true)
+            XCTAssertEqual(values, success ? [0.5, 1] : [0.5])
+        }
+    }
+
     func testSHA256ParsingAndVerify() async throws {
         let temp = TempDirectory.make()
         defer { temp.removeAll() }
