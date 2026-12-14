@@ -112,6 +112,40 @@ final class ProfileRepositoryTests: XCTestCase {
         XCTAssertTrue(doc.profiles.isEmpty, "隔离后重新加载为空文档")
     }
 
+    /// 逐条容错：个别条目损坏只隔离坏条目，其余服务器照常加载。
+    func testPartiallyCorruptFileKeepsGoodEntries() throws {
+        let fileURL = temp.url.appendingPathComponent("profiles.json")
+        let goodID = UUID()
+        let json = """
+        {"schemaVersion":1,"currentProfileId":"\(goodID.uuidString)","profiles":[
+        {"id":"\(goodID.uuidString)","name":"好服务器","host":"good.example.com","sshPort":22,"username":"u","authMode":"agent","remotePort":7890},
+        {"id":"\(UUID().uuidString)","name":"坏服务器","sshPort":"not-a-number"}]}
+        """
+        try json.data(using: .utf8)!.write(to: fileURL)
+
+        let repo = makeRepo()
+        let doc = try repo.load()
+        XCTAssertEqual(doc.profiles.count, 1, "好条目应照常加载")
+        XCTAssertEqual(doc.profiles.first?.id, goodID)
+        XCTAssertEqual(doc.currentProfileId, goodID)
+        XCTAssertEqual(repo.lastLoadCorruptedEntryCount, 1)
+        let sides = try FileManager.default.contentsOfDirectory(at: temp.url, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix("corrupt-profiles-") }
+        XCTAssertEqual(sides.count, 1, "坏条目应隔离至 corrupt-profiles-*.json")
+    }
+
+    /// 版本门：高于当前版本的 schemaVersion 拒绝解码（隔离备份，不猜测新格式）。
+    func testFutureSchemaVersionIsRejected() throws {
+        let fileURL = temp.url.appendingPathComponent("profiles.json")
+        try #"{"schemaVersion":99,"currentProfileId":null,"profiles":[]}"#.data(using: .utf8)!.write(to: fileURL)
+        let repo = makeRepo()
+        XCTAssertThrowsError(try repo.load()) { error in
+            guard case ProfileRepositoryError.corrupted = error else {
+                return XCTFail("应抛出 .corrupted，实际 \(error)")
+            }
+        }
+    }
+
     // MARK: 防御性去重
 
     func testDuplicateProfileIDsAreDeduplicatedOnLoad() throws {

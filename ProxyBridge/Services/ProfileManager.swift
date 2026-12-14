@@ -70,7 +70,8 @@ final class ProfileManager {
 
     // MARK: - 启动装载
 
-    /// 从磁盘装载配置；损坏时隔离备份并以空配置启动（与拆分前 bootstrap 流程一致）。
+    /// 从磁盘装载配置；整体损坏时隔离备份并以空配置启动；个别条目损坏
+    /// 由仓库层逐条隔离（corrupt-profiles.json），其余服务器照常加载。
     func loadFromDisk() {
         do {
             document = try profileStore.load()
@@ -88,6 +89,15 @@ final class ProfileManager {
         } catch {
             logStore.append(raw: "读取配置失败：\(error.localizedDescription)", level: .error)
             document = .empty()
+        }
+        // 部分条目损坏的如实告知：坏条目已隔离至 corrupt-profiles.json，
+        // 其余服务器不受影响（用户可手工恢复坏条目）
+        let dropped = profileStore.lastLoadCorruptedEntryCount
+        if dropped > 0 {
+            logStore.append(
+                raw: "\(dropped) 个服务器条目无法解析，已隔离至 corrupt-profiles-*.json；其余配置照常加载",
+                level: .warning
+            )
         }
         profiles = document.profiles
         // 默认服务器优先：在册时启动选中它，否则恢复上次使用的服务器；

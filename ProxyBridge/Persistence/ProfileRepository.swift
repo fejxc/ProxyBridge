@@ -1,6 +1,8 @@
 import Foundation
 
-/// profiles.json 的文档结构。`schemaVersion` 为将来迁移预留。
+/// profiles.json 的文档结构。`schemaVersion` 为将来迁移预留：当前仅支持 v1，
+/// 高于当前版本的文件拒绝解码（corrupted → 隔离备份），避免旧版本 App
+/// 误读新格式静默丢字段。
 struct ProfilesDocument: Codable, Equatable {
     var schemaVersion: Int
     var profiles: [ServerProfile]
@@ -28,6 +30,9 @@ final class ProfileRepository: @unchecked Sendable {
     private let decoder: JSONDecoder
     private let fileManager = FileManager.default
     private let queue = DispatchQueue(label: "dev.sunyun.ProxyBridge.profiles")
+    /// 最近一次 load() 中被逐条隔离的损坏条目数（0 = 无）；
+    /// 供 ProfileManager 如实告知用户「部分条目已隔离」。
+    private var lastCorruptedEntryCount = 0
 
     init(directoryURL: URL? = nil) {
         let dir = directoryURL ?? Self.defaultDirectory()
@@ -47,14 +52,25 @@ final class ProfileRepository: @unchecked Sendable {
 
     var storageFileURL: URL { fileURL }
 
-    /// 读取。文件不存在 → 空文档；解码失败 → 抛 corrupted（不静默丢弃用户数据）。
+    /// 最近一次 load() 中被隔离的损坏条目数（queue 外读取；单 Int 读写原子）。
+    var lastLoadCorruptedEntryCount: Int { lastCorruptedEntryCount }
+
+    /// 读取。文件不存在 → 空文档；整体解码失败 → 抛 corrupted（不静默丢弃用户数据）；
+    /// 个别条目损坏 → 该条目隔离至 corrupt-profiles.json，其余照常加载
+    /// （单条损坏不再拖走全部服务器）。
     func load() throws -> ProfilesDocument {
         try queue.sync {
+            lastCorruptedEntryCount = 0
             guard fileManager.fileExists(atPath: fileURL.path) else {
                 return .empty()
             }
+            let data = try Data(contentsOf: fileURL)
+            // 版本门：高于当前版本的文件拒绝解码（隔离备份），不猜测新格式
+            if let version = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let schema = version["schemaVersion"] as? Int, schema > ProfilesDocument.currentSchemaVersion {
+                throw ProfileRepositoryError.corrupted(underlying: "schemaVersion \(schema) 高于当前版本 \(ProfilesDocument.currentSchemaVersion)")
+            }
             do {
-                let data = try Data(contentsOf: fileURL)
                 let doc = try decoder.decode(ProfilesDocument.self, from: data)
                 // 去重防御：id 重复时保留首次出现
                 var seen = Set<UUID>()
@@ -66,11 +82,60 @@ final class ProfileRepository: @unchecked Sendable {
                 }
                 return out
             } catch let decodingError as DecodingError {
+                // 逐条容错：顶层结构完好但个别条目损坏时，只隔离坏条目，
+                // 其余服务器照常加载（旧行为整文件判废 → 用户全部服务器“消失”）
+                if let partial = decodePartially(from: data) {
+                    return partial
+                }
                 throw ProfileRepositoryError.corrupted(underlying: String(describing: decodingError))
             } catch {
                 throw ProfileRepositoryError.corrupted(underlying: error.localizedDescription)
             }
         }
+    }
+
+    /// 逐条容错解码：顶层解不出 profiles 数组 → nil（整体损坏）；
+    /// 逐条解码，坏条目收集后写入 corrupt-profiles.json 供人工恢复，
+    /// 好条目照常返回。currentProfileId 悬空时回退首个好条目（与全量路径一致）。
+    /// 注意：必须在调用方持有的 queue 上执行（quarantineCorruptEntries 无锁）。
+    private func decodePartially(from data: Data) -> ProfilesDocument? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let rawProfiles = root["profiles"] as? [[String: Any]] else { return nil }
+        let version = root["schemaVersion"] as? Int ?? ProfilesDocument.currentSchemaVersion
+        var good: [ServerProfile] = []
+        var bad: [[String: Any]] = []
+        var seen = Set<UUID>()
+        for raw in rawProfiles {
+            do {
+                let profile = try decoder.decode(ServerProfile.self, from: try JSONSerialization.data(withJSONObject: raw))
+                guard seen.insert(profile.id).inserted else { continue } // 重复 id：保留首个
+                good.append(profile)
+            } catch {
+                bad.append(raw)
+            }
+        }
+        if !bad.isEmpty {
+            lastCorruptedEntryCount = bad.count
+            quarantineCorruptEntries(bad)
+        }
+        var out = ProfilesDocument(schemaVersion: version, profiles: good, currentProfileId: nil)
+        if let cur = root["currentProfileId"] as? String, let id = UUID(uuidString: cur), seen.contains(id) {
+            out.currentProfileId = id
+        } else {
+            out.currentProfileId = good.first?.id
+        }
+        if let def = root["defaultProfileId"] as? String, let id = UUID(uuidString: def), seen.contains(id) {
+            out.defaultProfileId = id
+        }
+        return out
+    }
+
+    /// 损坏条目落盘供人工恢复（附加时间戳防覆盖；写失败不影响主流程）。
+    private func quarantineCorruptEntries(_ entries: [[String: Any]]) {
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let side = directoryURL.appendingPathComponent("corrupt-profiles-\(stamp)-\(UUID().uuidString.prefix(8)).json")
+        guard let data = try? JSONSerialization.data(withJSONObject: entries, options: [.prettyPrinted]) else { return }
+        try? data.write(to: side, options: [.atomic])
     }
 
     /// 原子写入。目录不存在时自动创建。

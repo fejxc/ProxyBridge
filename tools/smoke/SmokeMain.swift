@@ -292,6 +292,36 @@ struct SmokeMain {
         let emptyAfter = (try? repo.load())?.profiles.isEmpty ?? false
         check("S09b", "隔离后加载为空", quarantined && emptyAfter)
 
+        // 逐条容错：个别条目损坏不再拖走全部服务器（旧行为整文件判废）
+        let goodID = UUID()
+        let partialJSON = """
+        {"schemaVersion":1,"currentProfileId":"\(goodID.uuidString)","profiles":[
+        {"id":"\(goodID.uuidString)","name":"好服务器","host":"good.example.com","sshPort":22,"username":"u","authMode":"agent","remotePort":7890},
+        {"id":"\(UUID().uuidString)","name":"坏服务器","sshPort":"not-a-number"}]}
+        """
+        try? partialJSON.data(using: .utf8)!.write(to: fileURL)
+        let partialDoc = try? repo.load()
+        let corruptSide = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil))?
+            .contains { $0.lastPathComponent.hasPrefix("corrupt-profiles-") } ?? false
+        check("S09c", "单条损坏：好条目照常加载，坏条目隔离", 
+              partialDoc?.profiles.count == 1 && partialDoc?.profiles.first?.id == goodID
+              && partialDoc?.currentProfileId == goodID && repo.lastLoadCorruptedEntryCount == 1 && corruptSide)
+        // 整体结构损坏（非 JSON）仍抛 corrupted，不误入逐条路径
+        try? "{not json at all".data(using: .utf8)!.write(to: fileURL)
+        var threwAgain = false
+        do { _ = try repo.load() } catch { threwAgain = true }
+        check("S09d", "整体损坏仍抛 .corrupted（不误入逐条路径）", threwAgain)
+        try? repo.quarantineCorruptFile()
+        // 版本门：高于当前版本的 schemaVersion 拒绝解码（隔离备份，不猜测新格式）
+        let futureJSON = """
+        {"schemaVersion":99,"currentProfileId":null,"profiles":[]}
+        """
+        try? futureJSON.data(using: .utf8)!.write(to: fileURL)
+        var threwFuture = false
+        do { _ = try repo.load() } catch { threwFuture = true }
+        check("S09e", "未来版本 schemaVersion 拒绝解码", threwFuture)
+        try? repo.quarantineCorruptFile()
+
         // 重复 id 去重
         let id = UUID()
         let dupJSON = """
