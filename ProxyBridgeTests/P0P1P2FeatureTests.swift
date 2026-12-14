@@ -381,6 +381,7 @@ final class AppViewModelFeatureTests: XCTestCase {
             snap.phase = .error
             snap.sshProcessRunning = false
             snap.humanReadableDetail = "远端 127.0.0.1:17890 监听失败：端口可能被占用或服务器禁止转发。"
+            snap.failureKind = .remoteBindConflict
             spy.emit(snap)
         }
 
@@ -414,6 +415,7 @@ final class AppViewModelFeatureTests: XCTestCase {
         snap.phase = .error
         snap.sshProcessRunning = false
         snap.humanReadableDetail = "本地 Relay 无法启动（端口可能被占用）：…（NSPOSIXErrorDomain…98）"
+        snap.failureKind = .localRelayConflict
         spy.emit(snap)
         let retried = await waitUntilMain { spy.connectCalls.count == connectsBefore + 1 }
         XCTAssertTrue(retried, "本地 Relay 端口冲突应在窗口内自动重连")

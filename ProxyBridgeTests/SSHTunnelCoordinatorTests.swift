@@ -234,7 +234,7 @@ struct FailingHTTPEntryFactory: Sendable {
 final class FakeRelay: TCPRelaying, @unchecked Sendable {
     let sessionID = UUID()
     var onStatistics: (@Sendable (TrafficSnapshot) -> Void)?
-    var onFailure: (@Sendable (String) -> Void)?
+    var onFailure: (@Sendable (String, TunnelFailureKind) -> Void)?
     private let lock = NSLock()
     private var targetHistory: [LocalProxyEndpoint] = []
     private var stopped = false

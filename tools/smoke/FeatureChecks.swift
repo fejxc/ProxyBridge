@@ -421,6 +421,7 @@ extension SmokeMain {
         snap.phase = .error
         snap.sshProcessRunning = false
         snap.humanReadableDetail = "远端 127.0.0.1:17890 监听失败：端口可能被占用或服务器禁止转发。"
+        snap.failureKind = .remoteBindConflict
         spy.onEvent?(.snapshot(snap))
         let reported = await waitSmokeUntil {
             if case .report(let list)? = model.portConflict?.state { return list.count == 2 }
@@ -451,6 +452,7 @@ extension SmokeMain {
             snap.phase = .error
             snap.sshProcessRunning = false
             snap.humanReadableDetail = "远端 127.0.0.1:17890 监听失败：端口可能被占用或服务器禁止转发。"
+            snap.failureKind = .remoteBindConflict
             return snap
         }
         // 重连结局 = 立即再报冲突（真实协调器在 -R 绑定失败时同样直接退出为 error，不会先报 connected）
@@ -481,6 +483,7 @@ extension SmokeMain {
         relayError.phase = .error
         relayError.sshProcessRunning = false
         relayError.humanReadableDetail = "本地 Relay 无法启动（端口可能被占用）：地址已被使用"
+        relayError.failureKind = .localRelayConflict
         relaySpy.onEvent?(.snapshot(relayError))
         let relayRetried = await waitSmokeUntil { relaySpy.connects.count == 2 }
         check("F15", "本地 Relay 端口冲突限时自动重连", relayRetried)

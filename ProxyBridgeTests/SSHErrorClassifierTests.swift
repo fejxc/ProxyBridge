@@ -39,10 +39,12 @@ final class SSHErrorClassifierTests: XCTestCase {
             exitCode: 255,
             stderr: "Warning: remote port forwarding failed for listen port 7890"
         )
-        guard case .error(let detail) = c else {
+        guard case .error(let detail, let kind) = c else {
             return XCTFail("应为 error，实际 \(c)")
         }
         XCTAssertTrue(detail.contains("端口") || detail.contains("转发"))
+        // 结构化分类：转发绑定失败进限时冲突窗口，不走普通退避重试
+        XCTAssertEqual(kind, .remoteBindConflict)
     }
 
     func testAdministrativelyProhibitedIsError() {
@@ -78,7 +80,7 @@ final class SSHErrorClassifierTests: XCTestCase {
     func testPhaseMapping() {
         let auth = SSHErrorClassifier.phaseAndDetail(for: .authRequired(detail: "x"))
         XCTAssertEqual(auth.phase, .authRequired)
-        let err = SSHErrorClassifier.phaseAndDetail(for: .error(detail: "y"))
+        let err = SSHErrorClassifier.phaseAndDetail(for: .error(detail: "y", kind: .permanent))
         XCTAssertEqual(err.phase, .error)
         let generic = SSHErrorClassifier.phaseAndDetail(for: .genericFailure(exitCode: 9))
         XCTAssertEqual(generic.phase, .error)

@@ -120,7 +120,7 @@ final class SSHRemoteProbe: RemoteProbeExecuting {
             switch SSHErrorClassifier.classify(exitCode: exitCode, stderr: stderr) {
             case .hostKeyUnknown(let detail), .authRequired(let detail):
                 return .authRequired(detail: detail)
-            case .error(let errorDetail):
+            case .error(let errorDetail, _):
                 return .connectionFailure(reason: errorDetail.isEmpty ? "SSH 连接失败（exit 255）" : errorDetail)
             case .genericFailure(let code):
                 return .connectionFailure(reason: "SSH 连接失败（exit \(code)）")

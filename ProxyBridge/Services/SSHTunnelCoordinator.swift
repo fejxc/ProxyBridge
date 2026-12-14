@@ -301,6 +301,7 @@ final class SSHTunnelCoordinator: TunnelService {
             finishSetup(session: session, profileID: id) {
                 var error = self.baseSnapshot(profileID: id, phase: .error)
                 error.humanReadableDetail = failure
+                error.failureKind = .permanent // 本地二进制/密钥配置问题：重试无意义
                 session.phase = .error
                 return error
             }
@@ -327,8 +328,8 @@ final class SSHTunnelCoordinator: TunnelService {
                 }
             }
             let trafficID = relay.sessionID
-            relay.onFailure = { [weak self] detail in
-                Task { @MainActor [weak self] in self?.relayFailed(profileID: id, trafficID: trafficID, detail: detail) }
+            relay.onFailure = { [weak self] detail, kind in
+                Task { @MainActor [weak self] in self?.relayFailed(profileID: id, trafficID: trafficID, detail: detail, kind: kind) }
             }
             do {
                 let port = try await relay.start(port: UInt16(profile.relayPort ?? 0), target: localEndpoint)
@@ -341,6 +342,7 @@ final class SSHTunnelCoordinator: TunnelService {
                     session.phase = .error
                     var failure = self.baseSnapshot(profileID: id, phase: .error)
                     failure.humanReadableDetail = "本地 Relay 无法启动（端口可能被占用）：\(error.localizedDescription)"
+                    failure.failureKind = .localRelayConflict // 启动失败多为端口被占：限时重试窗口
                     return failure
                 }
                 return
@@ -384,6 +386,7 @@ final class SSHTunnelCoordinator: TunnelService {
                         session.phase = .error
                         var errorState = self.baseSnapshot(profileID: id, phase: .error)
                         errorState.humanReadableDetail = "等待密码输入超时（90 秒）：已取消本次连接，请重新点「连接」"
+                        errorState.failureKind = .permanent // 用户未响应：不自动重试
                         return errorState
                     }
                     return
@@ -398,6 +401,7 @@ final class SSHTunnelCoordinator: TunnelService {
                     session.phase = .error
                     var errorState = self.baseSnapshot(profileID: id, phase: .error)
                     errorState.humanReadableDetail = "无法准备 SSH 密码凭据（临时目录不可写）"
+                    errorState.failureKind = .permanent // 本地环境问题：不自动重试
                     return errorState
                 }
                 return
@@ -502,6 +506,7 @@ final class SSHTunnelCoordinator: TunnelService {
             finishSetup(session: session, profileID: id) {
                 var errorState = self.baseSnapshot(profileID: id, phase: .error)
                 errorState.humanReadableDetail = "无法启动 SSH 进程：\(error.localizedDescription)"
+                errorState.failureKind = .permanent // 进程无法拉起：不自动重试
                 session.phase = .error
                 return errorState
             }
@@ -888,6 +893,7 @@ final class SSHTunnelCoordinator: TunnelService {
 
         var snap = baseSnapshot(profileID: profileID, phase: phase)
         snap.humanReadableDetail = detail
+        snap.failureKind = SSHErrorClassifier.failureKind(for: classification)
         // 原始错误透传：我们的解读是注释，不是替换——sshd 的原话一并呈现，避免
         // 翻译层丢失关键信息（v1.5.1 前的「端口占用」误导即源于此）
         if let rawLine = SSHErrorClassifier.mostInformativeLine(stderr: stderr),
@@ -901,7 +907,7 @@ final class SSHTunnelCoordinator: TunnelService {
         onEvent?(.snapshot(snap))
     }
 
-    private func relayFailed(profileID: UUID, trafficID: UUID, detail: String) {
+    private func relayFailed(profileID: UUID, trafficID: UUID, detail: String, kind: TunnelFailureKind) {
         guard let session = sessions[profileID], session.trafficID == trafficID, !session.userStopped else { return }
         session.task?.cancel(); session.task = nil
         session.phase = .error
@@ -910,6 +916,7 @@ final class SSHTunnelCoordinator: TunnelService {
         session.localVerified = nil; session.remoteVerified = nil
         var snapshot = baseSnapshot(profileID: profileID, phase: .error)
         snapshot.humanReadableDetail = detail
+        snapshot.failureKind = kind
         onEvent?(.snapshot(snapshot))
     }
 

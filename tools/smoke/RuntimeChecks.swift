@@ -33,9 +33,9 @@ extension SmokeMain {
         check("P03", "HTTP 入口与远端探测脚本通过本机 POSIX shell 语法检查",
               shellParses(RemoteProbeCommand.script(remotePort: 7890, protocol: .http,
                                                     urlString: CurlProxyProbe.verificationURL)))
-        func snapshot(_ phase: TunnelPhase, detail: String = "") -> TunnelSnapshot {
+        func snapshot(_ phase: TunnelPhase, detail: String = "", kind: TunnelFailureKind? = nil) -> TunnelSnapshot {
             var value = TunnelSnapshot.idle(profile.id)
-            value.phase = phase; value.humanReadableDetail = detail
+            value.phase = phase; value.humanReadableDetail = detail; value.failureKind = kind
             value.sshProcessRunning = phase == .connected || phase == .degraded
             value.localProxyVerified = value.sshProcessRunning ? true : nil
             value.remoteProbeVerified = value.sshProcessRunning ? true : nil
@@ -56,15 +56,15 @@ extension SmokeMain {
               && ManagedTunnelService.retryDelay(attempt: 3) == 8 && ManagedTunnelService.retryDelay(attempt: 100) == 60)
         check("D02", "认证与转发配置错误不自动重试",
               !ManagedTunnelService.shouldRetry(snapshot(.authRequired))
-              && !ManagedTunnelService.shouldRetry(snapshot(.error, detail: "远程监听端口建立失败")))
+              && !ManagedTunnelService.shouldRetry(snapshot(.error, detail: "远程监听端口建立失败", kind: .remoteBindConflict)))
         let (runtime, spy) = make()
         runtime.connect(configuration: config)
         runtime.connect(configuration: config)
         check("D03", "运行时仍防止双连击", spy.connections.count == 1)
-        spy.emit(snapshot(.error, detail: "网络不可达"))
+        spy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork))
         let retried = await waitSmokeUntil { spy.connections.count == 2 }
         check("D04", "网络断线自动建立新连接", retried)
-        spy.emit(snapshot(.error, detail: "网络不可达"))
+        spy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork))
         runtime.disconnect(profileID: profile.id)
         let stoppedCount = spy.connections.count
         try? await Task.sleep(nanoseconds: 150_000_000)
@@ -103,7 +103,7 @@ extension SmokeMain {
 
         let (disabled, disabledSpy) = make()
         disabled.connect(configuration: config)
-        disabledSpy.emit(snapshot(.error, detail: "网络不可达"))
+        disabledSpy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork))
         disabled.updateReconnectPreference(profileID: profile.id, enabled: false, rememberPassword: false)
         try? await Task.sleep(nanoseconds: 100_000_000)
         check("D11", "关闭自动重连立即取消待重试任务", disabledSpy.connections.count == 1 && !disabled.isActive(profileID: profile.id))
@@ -126,10 +126,10 @@ extension SmokeMain {
         // 若等退避任务自行执行完再休眠，则测不到取消路径。
         let (backoffWake, backoffSpy) = make()
         backoffWake.connect(configuration: config)
-        backoffSpy.emit(snapshot(.error, detail: "网络不可达"))
+        backoffSpy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork))
         let firstRetryDone = await waitSmokeUntil { backoffSpy.connections.count == 2 }
         check("D29a", "首次断线退避正常完成重连", firstRetryDone)
-        backoffSpy.emit(snapshot(.error, detail: "网络不可达")) // 第二次失败 → 新退避排程（delay 0.1s，任务在睡）
+        backoffSpy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork)) // 第二次失败 → 新退避排程（delay 0.1s，任务在睡）
         try? await Task.sleep(nanoseconds: 5_000_000)
         backoffWake.prepareForSleep()   // 取消仍在睡眠的退避任务（取消路径须清条目）
         try? await Task.sleep(nanoseconds: 100_000_000) // 模拟真实休眠：给孤儿任务醒来的机会
@@ -137,12 +137,29 @@ extension SmokeMain {
         let backoffRecovered = await waitSmokeUntil { backoffSpy.connections.count == 3 }
         check("D29b", "退避中休眠后唤醒仍恢复连接（无孤儿排程）", backoffRecovered)
         backoffWake.terminateAllSessions()
+
+        // 回归：自愈决策只消费结构化 failureKind，与展示文案彻底解耦——
+        // 文案改成任意内容（甚至空串）不影响重试/冲突窗口判定。
+        let (decoupled, decoupledSpy) = make()
+        decoupled.connect(configuration: config)
+        decoupledSpy.emit(snapshot(.error, detail: "全新文案：文案重构回归验证", kind: .transientNetwork))
+        let decoupledRetry = await waitSmokeUntil { decoupledSpy.connections.count == 2 }
+        check("D30a", "重试判定不依赖文案（kind 正确即重试）", decoupledRetry)
+        decoupledSpy.emit(snapshot(.error, detail: "", kind: .permanent))
+        let permanentCount = decoupledSpy.connections.count
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        check("D30b", "permanent 不重试（即使文案看似瞬态错误）",
+              decoupledSpy.connections.count == permanentCount && !decoupled.isActive(profileID: profile.id))
+        decoupledSpy.emit(snapshot(.error, detail: "任意文案", kind: .remoteBindConflict))
+        let conflictRetry = await waitSmokeUntil { decoupledSpy.connections.count == permanentCount + 1 }
+        check("D30c", "冲突窗口判定不依赖文案（kind 正确即限时重试）", conflictRetry)
+        decoupled.terminateAllSessions()
         let (cancel, cancelSpy) = make()
         cancel.connect(configuration: config)
         cancel.onEvent = { event in
             if case .snapshot(let state) = event, state.phase == .reconnecting { cancel.disconnect(profileID: state.profileId) }
         }
-        cancelSpy.emit(snapshot(.error, detail: "网络不可达"))
+        cancelSpy.emit(snapshot(.error, detail: "网络不可达", kind: .transientNetwork))
         try? await Task.sleep(nanoseconds: 100_000_000)
         check("D25", "重连事件中同步断开也无残留恢复任务", cancelSpy.connections.count == 1 && !cancel.isActive(profileID: profile.id))
         cancel.onEvent = nil
@@ -382,7 +399,7 @@ extension SmokeMain {
         model.cancelPasswordPrompt()
         check("D20", "取消密码后清理输入卡", model.pendingPasswordProfileId == nil)
         var failure = TunnelSnapshot.idle(startup.id)
-        failure.phase = .error; failure.humanReadableDetail = "网络不可达"
+        failure.phase = .error; failure.humanReadableDetail = "网络不可达"; failure.failureKind = .transientNetwork
         startupSpy.emit(failure)
         let notified = await waitSmokeUntil { system.notifications.count == 1 }
         failure.humanReadableDetail = "网络不可达：再次失败"

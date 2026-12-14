@@ -148,6 +148,7 @@ final class RemoteJanitorTests: XCTestCase {
         snap.phase = .error
         snap.sshProcessRunning = false
         snap.humanReadableDetail = "远端 127.0.0.1:17890 监听失败：端口可能被占用或服务器禁止转发。"
+        snap.failureKind = .remoteBindConflict
         spy.emit(snap)
         let diagnosed = await waitUntilMain {
             if case .report(let holdings)? = model.portConflict?.state { return holdings.count == 2 }
@@ -186,6 +187,7 @@ final class RemoteJanitorTests: XCTestCase {
         var snap = TunnelSnapshot.idle(current.id)
         snap.phase = .error
         snap.humanReadableDetail = "远端 127.0.0.1:17890 监听失败：端口可能被占用或服务器禁止转发。"
+        snap.failureKind = .remoteBindConflict
         spy.emit(snap)
         let unavailable = await waitUntilMain {
             if case .unavailable? = model.portConflict?.state { return true }

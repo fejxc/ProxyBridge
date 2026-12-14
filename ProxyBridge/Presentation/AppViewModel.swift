@@ -1443,7 +1443,7 @@ final class AppViewModel {
             scheduleProxyRescanAfterLocalFailure()
         }
         // 远端端口绑定冲突 → 自动发起只读诊断（用户确认后才清理）
-        if snap.phase == .error, ManagedTunnelService.isRemoteBindConflict(snap.humanReadableDetail) {
+        if snap.phase == .error, ManagedTunnelService.isRemoteBindConflict(snap) {
             conflicts.scheduleInspection(profileID: snap.profileId)
         }
         // 冲突后恢复连接成功 → 诊断卡撤下（清理中的除外，清理流程自己收尾）

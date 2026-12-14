@@ -117,6 +117,22 @@ struct TunnelRecoveryDecision: Equatable, Sendable {
 /// - `false` = 已验证失败
 /// - `true`  = 已验证成功
 /// 任何地方都不得把 `nil` 当作 `true` 处理。
+/// 结构化故障分类：策略层（自动重试/冲突窗口/诊断触发）只消费本枚举，
+/// 不再对 humanReadableDetail 做文案子串匹配——UI 文案调整不会再静默
+/// 破坏自愈逻辑（编译期保护）。
+enum TunnelFailureKind: Sendable, Equatable {
+    /// 瞬态网络错误（DNS 解析失败/超时/不可达/端口拒绝）：指数退避自动重试
+    case transientNetwork
+    /// SSH 进程异常退出（无 stderr 特征）：指数退避自动重试
+    case processExited
+    /// 远端监听失败（旧 sshd 未释放端口/禁止转发）：限时重试窗口
+    case remoteBindConflict
+    /// 本地 Relay 监听失败（端口被占/启动失败）：限时重试窗口
+    case localRelayConflict
+    /// 确定性失败（认证/配置/密码超时/进程无法启动等）：不自动重试
+    case permanent
+}
+
 struct TunnelSnapshot: Equatable, Sendable {
     let profileId: UUID
     var phase: TunnelPhase
@@ -138,6 +154,9 @@ struct TunnelSnapshot: Equatable, Sendable {
     var httpAdapterDetail: String? = nil
     /// 首次连接且 known_hosts 无记录：应用内 TOFU 引导可用（主机密钥变化时不置位）。
     var hostKeyNeedsTrust: Bool = false
+    /// 结构化故障分类（仅 error 相有值）：由产生故障的一方设置，
+    /// 策略层据此决策重试/冲突窗口，不依赖展示文案。
+    var failureKind: TunnelFailureKind? = nil
     /// 远端缺少 curl：端到端验证被阻塞，UI 提供安装指引（缺 Privoxy 走 httpAdapterStatus）。
     var remoteCurlMissing: Bool = false
     /// 连续业务探测硬失败次数；unknown/缺 curl 属不确定，不计数。

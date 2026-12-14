@@ -9,8 +9,9 @@ enum SSHErrorClassifier {
         case hostKeyUnknown(detail: String)
         /// 认证或主机密钥问题 → authRequired（停止无意义重试，等用户处理）
         case authRequired(detail: String)
-        /// 转发绑定失败 / sshd 禁止转发 / 网络不可达等 → error
-        case error(detail: String)
+        /// 转发绑定失败 / sshd 禁止转发 / 网络不可达等 → error；
+        /// kind 携带结构化故障分类，策略层据此决策重试，不依赖文案。
+        case error(detail: String, kind: TunnelFailureKind)
         /// 无 stderr 特征的一般失败
         case genericFailure(exitCode: Int32)
     }
@@ -36,22 +37,22 @@ enum SSHErrorClassifier {
             return .authRequired(detail: "SSH 认证被拒绝：检查密钥/ssh-agent 与远端 authorized_keys")
         }
         if lower.contains("remote port forwarding failed") {
-            return .error(detail: "远程监听端口建立失败：端口可能被占用或 sshd 限制转发（AllowTcpForwarding/PermitListen），请修改远端端口或联系服务器管理员")
+            return .error(detail: "远程监听端口建立失败：端口可能被占用或 sshd 限制转发（AllowTcpForwarding/PermitListen），请修改远端端口或联系服务器管理员", kind: .remoteBindConflict)
         }
         if lower.contains("administratively prohibited") {
-            return .error(detail: "服务器禁止 TCP 转发（sshd AllowTcpForwarding=no）：请联系管理员，App 不会修改 sshd 配置")
+            return .error(detail: "服务器禁止 TCP 转发（sshd AllowTcpForwarding=no）：请联系管理员，App 不会修改 sshd 配置", kind: .permanent)
         }
         if lower.contains("could not resolve hostname") {
-            return .error(detail: "无法解析 SSH 主机名：检查主机名拼写与 DNS")
+            return .error(detail: "无法解析 SSH 主机名：检查主机名拼写与 DNS", kind: .transientNetwork)
         }
         if lower.contains("connection timed out") || lower.contains("timed out") {
-            return .error(detail: "连接 SSH 主机超时：检查网络、内网路由或 VPN")
+            return .error(detail: "连接 SSH 主机超时：检查网络、内网路由或 VPN", kind: .transientNetwork)
         }
         if lower.contains("no route to host") || lower.contains("network is unreachable") {
-            return .error(detail: "网络不可达：检查内网路由或 VPN")
+            return .error(detail: "网络不可达：检查内网路由或 VPN", kind: .transientNetwork)
         }
         if lower.contains("connection refused") {
-            return .error(detail: "SSH 端口拒绝连接：确认主机与 SSH 端口正确且 sshd 在运行")
+            return .error(detail: "SSH 端口拒绝连接：确认主机与 SSH 端口正确且 sshd 在运行", kind: .transientNetwork)
         }
         if lower.contains("too many authentication failures") {
             return .authRequired(detail: "认证尝试次数超限：减少 ssh-agent 中加载的密钥或改用指定密钥模式")
@@ -80,6 +81,18 @@ enum SSHErrorClassifier {
         return chosen.isEmpty ? nil : String(chosen.prefix(160))
     }
 
+    /// 分类 → 快照的结构化故障分类（nil = 无重试语义，如 authRequired 域）。
+    static func failureKind(for classification: Classification) -> TunnelFailureKind? {
+        switch classification {
+        case .hostKeyUnknown, .authRequired:
+            return nil
+        case .error(_, let kind):
+            return kind
+        case .genericFailure:
+            return .processExited
+        }
+    }
+
     /// 分类 → 状态机快照字段（相 + 文案）。
     static func phaseAndDetail(for classification: Classification) -> (phase: TunnelPhase, detail: String) {
         switch classification {
@@ -87,7 +100,7 @@ enum SSHErrorClassifier {
             return (.authRequired, detail)
         case .authRequired(let detail):
             return (.authRequired, detail)
-        case .error(let detail):
+        case .error(let detail, _):
             return (.error, detail)
         case .genericFailure(let code):
             return (.error, "SSH 进程异常退出（退出码 \(code)），请查看日志")

@@ -4,7 +4,8 @@ import Network
 protocol TCPRelaying: AnyObject, Sendable {
     var sessionID: UUID { get }
     var onStatistics: (@Sendable (TrafficSnapshot) -> Void)? { get set }
-    var onFailure: (@Sendable (String) -> Void)? { get set }
+    /// 运行期失败上报：携带结构化故障分类（策略层据此决策，不依赖文案）。
+    var onFailure: (@Sendable (String, TunnelFailureKind) -> Void)? { get set }
     func start(port: UInt16, target: LocalProxyEndpoint) async throws -> UInt16
     /// 本地代理端点变化时切换转发目标：只影响之后接受的连接；
     /// 已建立的连接不受影响（旧端点死亡时对端会自然断开）。
@@ -21,7 +22,7 @@ struct TCPRelayFactory: TCPRelayMaking {
 final class TCPRelay: TCPRelaying, @unchecked Sendable {
     let sessionID = UUID()
     var onStatistics: (@Sendable (TrafficSnapshot) -> Void)?
-    var onFailure: (@Sendable (String) -> Void)?
+    var onFailure: (@Sendable (String, TunnelFailureKind) -> Void)?
     private let queue = DispatchQueue(label: "ProxyBridge.tcp-relay", qos: .utility)
     private let profileID: UUID
     private var listener: NWListener?
@@ -63,11 +64,11 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
                         self.listener = listener
                         listener.stateUpdateHandler = { [weak self] state in self?.listenerState(state) }
                         listener.newConnectionHandler = { [weak self] connection in self?.accept(connection) }
-                        let timeout = DispatchWorkItem { [weak self] in self?.fail("本地 Relay 启动超时") }
+                        let timeout = DispatchWorkItem { [weak self] in self?.fail("本地 Relay 启动超时", kind: .permanent) }
                         startupTimeout = timeout
                         queue.asyncAfter(deadline: .now() + 5, execute: timeout)
                         listener.start(queue: queue)
-                    } catch { fail(error.localizedDescription) }
+                    } catch { fail(error.localizedDescription, kind: .permanent) }
                 }
             }
         } onCancel: { self.stop() }
@@ -90,7 +91,7 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
         guard !stopped else { return }
         switch state {
         case .ready:
-            guard let port = listener?.port?.rawValue else { fail("无法读取 Relay 监听端口"); return }
+            guard let port = listener?.port?.rawValue else { fail("无法读取 Relay 监听端口", kind: .permanent); return }
             value.relayPort = port; value.isRunning = true
             lastTick = DispatchTime.now().uptimeNanoseconds
             value.sequence += 1
@@ -101,22 +102,22 @@ final class TCPRelay: TCPRelaying, @unchecked Sendable {
             timer.setEventHandler { [weak self] in self?.publishTick() }
             self.timer = timer; timer.resume(); onStatistics?(value)
         case .failed(let error):
-            fail("本地 Relay 监听失败：\(error.localizedDescription)")
+            fail("本地 Relay 监听失败：\(error.localizedDescription)", kind: .localRelayConflict)
         case .waiting(let error):
             // .waiting 非终态（等待网络条件改善后可自行恢复，不应拆除整个 Relay）；
             // 但端口被占用这类确定性失败必须立即报错，否则拖到 5 秒启动超时
             if case .posix(.EADDRINUSE) = error {
-                fail("本地 Relay 监听失败：\(error.localizedDescription)")
+                fail("本地 Relay 监听失败：\(error.localizedDescription)", kind: .localRelayConflict)
             }
         default: break
         }
     }
 
-    private func fail(_ detail: String) {
+    private func fail(_ detail: String, kind: TunnelFailureKind) {
         let starting = startup != nil
         startup?.resume(throwing: NSError(domain: "ProxyBridge.Relay", code: 2, userInfo: [NSLocalizedDescriptionKey: detail])); startup = nil
         stopOnQueue()
-        if !starting { onFailure?(detail) }
+        if !starting { onFailure?(detail, kind) }
     }
 
     private func stopOnQueue() {

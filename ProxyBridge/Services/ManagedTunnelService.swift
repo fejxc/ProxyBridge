@@ -69,23 +69,26 @@ final class ManagedTunnelService: TunnelService {
         min(maximum, base * pow(2, Double(min(max(attempt, 0), 20))))
     }
 
+    /// 可自动退避重试的故障：只看结构化分类（transientNetwork/processExited），
+    /// 不再对展示文案做子串匹配——文案调整不会静默破坏自愈。
     static func shouldRetry(_ snapshot: TunnelSnapshot) -> Bool {
         guard snapshot.phase == .error else { return false }
-        let detail = snapshot.humanReadableDetail
-        guard !detail.contains("密码"), !detail.contains("主机密钥") else { return false }
-        return ["无法解析 SSH 主机名", "网络不可达", "连接 SSH 主机超时", "SSH 端口拒绝连接", "SSH 进程异常退出"].contains { detail.contains($0) }
+        switch snapshot.failureKind {
+        case .transientNetwork, .processExited: return true
+        default: return false
+        }
     }
 
     /// 远端转发端口绑定冲突（常见：上次连接的 sshd 未释放端口，1–3 分钟自愈）。
     /// 与 shouldRetry 的永久配置错误不同：这类冲突限时自动重试（见 conflictWindow）。
-    static func isRemoteBindConflict(_ detail: String) -> Bool {
-        detail.contains("监听失败：端口可能被占用")
+    static func isRemoteBindConflict(_ snapshot: TunnelSnapshot) -> Bool {
+        snapshot.phase == .error && snapshot.failureKind == .remoteBindConflict
     }
 
     /// 本地 Relay 端口冲突（固定 Relay 端口被其他进程占用）。
     /// 与远端冲突同一窗口语义：限时重试给占用方释放的机会，窗口过后转终态。
-    static func isLocalRelayConflict(_ detail: String) -> Bool {
-        detail.contains("本地 Relay 监听失败") || detail.contains("本地 Relay 无法启动")
+    static func isLocalRelayConflict(_ snapshot: TunnelSnapshot) -> Bool {
+        snapshot.phase == .error && snapshot.failureKind == .localRelayConflict
     }
 
     func connect(configuration: TunnelConfiguration) {
@@ -365,9 +368,7 @@ final class ManagedTunnelService: TunnelService {
         // 窗口内自动重试，窗口过后仍冲突 → 视为真实占用/禁转发，保持终态指引（不再无限重试）。
         // 过期时间戳不清空：否则下一个冲突事件会再开新窗口、永远停不下来；
         // 复位只发生在连接成功、非冲突事件或用户重新发起连接时。
-        let bindConflict = snapshot.phase == .error
-            && (Self.isRemoteBindConflict(snapshot.humanReadableDetail)
-                || Self.isLocalRelayConflict(snapshot.humanReadableDetail))
+        let bindConflict = Self.isRemoteBindConflict(snapshot) || Self.isLocalRelayConflict(snapshot)
         if bindConflict {
             let now = Date()
             if let since = policies[id]?.conflictSince {
