@@ -1,6 +1,7 @@
 import SwiftUI
 import AppKit
 import Carbon
+import OSLog
 
 @main
 @MainActor
@@ -106,8 +107,17 @@ final class ProxyBridgeAppDelegate: NSObject, NSApplicationDelegate {
         guard relaunchOnExit, let executable = Bundle.main.executableURL else { return }
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = ["-c", "sleep 1; exec '\(executable.path)'"]
-        try? task.run()
+        // 路径经位置参数 $0 传入而非插值进 shell 字符串：可执行路径含单引号
+        // 等字符时插值会截断命令甚至注入；$0 展开无此风险。
+        // sleep 1 延迟启动，确保本实例已退出、单实例锁已释放。
+        task.arguments = ["-c", "sleep 1; exec \"$0\"", executable.path]
+        do {
+            try task.run()
+        } catch {
+            // 重启失败不能静默：OSLog 留痕，便于排障「更新后没重启」类报告
+            Logger(subsystem: "dev.sunyun.ProxyBridge", category: "update")
+                .error("更新后重启失败：\(error.localizedDescription, privacy: .private)")
+        }
     }
 
     func showSettings() {
