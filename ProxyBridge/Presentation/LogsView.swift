@@ -118,8 +118,8 @@ struct LogsView: View {
                           systemImage: "doc.on.doc")
                 }
                 .help(L10n.t(model.settings.redactLogsOnCopy
-                      ? "复制时遮挡 IP / 用户@主机 / 密钥路径 / 凭据"
-                      : "当前设置：复制时不脱敏（包含主机与用户名），可在通用设置中开启"))
+                      ? "导出时再次遮挡 IP / 用户@主机 / 密钥路径 / 凭据（入库文本已脱敏）"
+                      : "入库文本已脱敏（不含主机与用户名）；此开关仅控制导出时的二次遮挡，可在通用设置中开启"))
 
                 Button {
                     model.revealLogFile()

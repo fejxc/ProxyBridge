@@ -369,9 +369,13 @@ struct SmokeMain {
         check("S15c", "IP 遮挡", LogRedaction.redact("host 192.168.1.100 down", options: .ipAddresses).contains("[IP]"))
         check("S15d", "Bearer 凭据遮挡", LogRedaction.redact("Bearer abcdef1234567890", options: .tokens) == "Bearer [凭据]")
         check("S15e", "公钥内容遮挡", LogRedaction.redact("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAbcdefg", options: .tokens).contains("[公钥内容]"))
-        let stored = LogRedaction.sanitizeForStorage("ssh -i ~/.ssh/k sunyun@10.11.154.192 Bearer abcdef1234567890 \u{1B}[31me\u{1B}[0m")
-        check("S16", "入库 sanitize+脱敏组合（IP 保留供排障）",
-              !stored.contains(".ssh/") && !stored.contains("abcdef") && !stored.contains("\u{1B}") && stored.contains("10.11.154.192"))
+        // 输入含独立 IP 与 user@IP 两种形态：user@IP 被 [用户@主机] 整体吸收，
+        // 独立 IP 才会变成 [IP]——两者都不得明文落盘
+        let stored = LogRedaction.sanitizeForStorage("ssh -i ~/.ssh/k sunyun@10.11.154.192 10.11.154.193 Bearer abcdef1234567890 \u{1B}[31me\u{1B}[0m")
+        check("S16", "入库 sanitize+全量脱敏（身份与凭据不落盘）",
+              !stored.contains(".ssh/") && !stored.contains("abcdef") && !stored.contains("\u{1B}")
+              && !stored.contains("10.11.154.192") && !stored.contains("10.11.154.193")
+              && !stored.contains("sunyun@") && stored.contains("[用户@主机]") && stored.contains("[IP]"))
     }
 
     // MARK: S17–S19 状态展示
@@ -909,8 +913,10 @@ struct SmokeMain {
         store.append(raw: "ip 10.11.154.192 sunyun@10.11.154.192", level: .success)
         let redacted = store.exportText(redacted: true)
         let raw = store.exportText(redacted: false)
-        check("S27c", "导出格式与脱敏开关",
-              redacted.contains("[成功]") && !redacted.contains("10.11.154.192") && raw.contains("10.11.154.192"))
+        // 入库已全量脱敏：两种导出都不含原文 IP；脱敏导出额外做二次遮挡
+        check("S27c", "导出格式与脱敏开关（入库即遮挡）",
+              redacted.contains("[成功]") && !redacted.contains("10.11.154.192")
+              && !raw.contains("10.11.154.192") && redacted.contains("[IP]"))
     }
 
     // MARK: S28 真实 curl 探测（本机回环，无外网依赖）+ S29 真实系统读取

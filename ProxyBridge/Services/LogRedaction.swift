@@ -123,9 +123,13 @@ enum LogRedaction {
         return s
     }
 
-    /// 入库前的默认处理：先 sanitize，再保守脱敏（日志界面默认不显示密钥路径与凭据）。
+    /// 入库前的默认处理：先 sanitize，再全量脱敏（密钥路径/用户@主机/IP/凭据）。
+    /// 磁盘审计日志（~/Library/Logs）与 OSLog 镜像长期留存且可被其他进程
+    /// 读取，身份类信息（用户名/主机/IP）不得明文落盘；UI 排障可读性
+    /// 不受影响——遮挡输出保持结构（[用户@主机] / [IP]），且诊断包导出
+    /// 本就用 .all 二次脱敏，前后一致。
     static func sanitizeForStorage(_ raw: String) -> String {
-        redact(sanitize(raw), options: [.keyPaths, .tokens])
+        redact(sanitize(raw), options: .all)
     }
 
     private static func replace(pattern: String, in text: String, with replacement: String) -> String {

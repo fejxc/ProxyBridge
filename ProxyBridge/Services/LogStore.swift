@@ -91,10 +91,10 @@ final class LogStore {
             entries.removeFirst(entries.count - Self.capacity)
         }
         switch level {
-        case .info: osLog.info("\(text, privacy: .public)")
-        case .success: osLog.notice("\(text, privacy: .public)")
-        case .warning: osLog.warning("\(text, privacy: .public)")
-        case .error: osLog.error("\(text, privacy: .public)")
+        case .info: osLog.info("\(text, privacy: .private)")
+        case .success: osLog.notice("\(text, privacy: .private)")
+        case .warning: osLog.warning("\(text, privacy: .private)")
+        case .error: osLog.error("\(text, privacy: .private)")
         }
         writeToFile(entry)
         return entry

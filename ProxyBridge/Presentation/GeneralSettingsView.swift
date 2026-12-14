@@ -72,7 +72,7 @@ struct GeneralSettingsView: View {
                     Divider()
                     settingRow(
                         title: L10n.t("复制日志时脱敏"),
-                        subtitle: L10n.t("遮挡内网 IP、用户@主机、密钥路径与凭据。")
+                        subtitle: L10n.t("日志入库时已遮挡密钥路径与凭据；此开关控制复制导出时对 IP、用户@主机的二次遮挡。")
                     ) {
                         Toggle(isOn: redactBinding) { EmptyView() }
                             .toggleStyle(.switch)

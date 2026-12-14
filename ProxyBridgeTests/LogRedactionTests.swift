@@ -95,14 +95,18 @@ final class LogRedactionTests: XCTestCase {
         XCTAssertFalse(out.contains("abcdef123456"))
     }
 
-    func testSanitizeForStorageMasksKeysAndTokensButKeepsReadability() {
+    func testSanitizeForStorageMasksIdentityAndCredentials() {
         let stored = LogRedaction.sanitizeForStorage(
             "ssh -i /Users/bob/.ssh/id_ed25519 sunyun@10.11.154.192 Bearer abcdef1234567890 \u{1B}[31merr\u{1B}[0m"
         )
         XCTAssertFalse(stored.contains("\u{1B}"))
         XCTAssertFalse(stored.contains(".ssh/"))
         XCTAssertFalse(stored.contains("abcdef1234567890"))
-        XCTAssertTrue(stored.contains("10.11.154.192"), "入库默认保留 IP 便于排障（导出时再遮挡）")
-        XCTAssertTrue(stored.contains("err"))
+        // 身份类信息（用户名/主机/IP）入库即遮挡：磁盘审计日志与 OSLog
+        // 长期留存且可被其他进程读取，不得明文落盘
+        XCTAssertFalse(stored.contains("10.11.154.192"), "入库遮挡 IP")
+        XCTAssertFalse(stored.contains("sunyun@"), "入库遮挡 用户@主机")
+        XCTAssertTrue(stored.contains("[IP]"))
+        XCTAssertTrue(stored.contains("err"), "普通文本保留可读性")
     }
 }

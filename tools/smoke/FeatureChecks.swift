@@ -180,8 +180,9 @@ extension SmokeMain {
         let rotatedText = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
         let memoryStore = LogStore()
         memoryStore.append(raw: "memory-only", level: .info)
-        check("F16", "日志落盘：脱敏写入真实文件、超限轮转归档、内存构造不触碰磁盘",
-              logText.contains("10.11.154.192") && !logText.contains("abcdef1234567890")
+        // 磁盘审计日志不得明文保留身份类信息（用户@主机/IP）：入库即全量脱敏
+        check("F16", "日志落盘：身份与凭据不落盘、超限轮转归档、内存构造不触碰磁盘",
+              !logText.contains("10.11.154.192") && !logText.contains("sunyun@") && !logText.contains("abcdef1234567890")
                 && FileManager.default.fileExists(atPath: logDir.appendingPathComponent("app.log.1").path)
                 && rotatedText.contains("rotate-trigger")
                 && memoryStore.fileURL == nil)

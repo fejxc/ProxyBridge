@@ -1341,7 +1341,7 @@ final class AppViewModel {
         let text = logStore.exportText(redacted: settings.redactLogsOnCopy)
         writeToPasteboard(text)
         flashCopyFeedback("已复制")
-        logStore.append(raw: "已复制日志（\(settings.redactLogsOnCopy ? "脱敏" : "未脱敏——包含主机与用户名")）", level: .info)
+        logStore.append(raw: "已复制日志（入库文本已脱敏；复制开关仅影响导出时的二次遮挡）", level: .info)
     }
 
     private func flashCopyFeedback(_ message: String) {

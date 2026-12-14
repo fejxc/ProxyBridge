@@ -33,7 +33,9 @@ final class LogStoreTests: XCTestCase {
         XCTAssertFalse(redacted.contains("sunyun@"), "脱敏导出遮挡 用户@主机")
 
         let raw = store.exportText(redacted: false)
-        XCTAssertTrue(raw.contains("10.11.154.192"), "未脱敏导出保留原文（用户显式选择）")
+        // 入库已全量脱敏：未脱敏导出展示的是入库后文本（身份已遮挡，无原文可泄）
+        XCTAssertFalse(raw.contains("10.11.154.192"), "入库即遮挡，导出无原文可泄")
+        XCTAssertTrue(raw.contains("[IP]"))
     }
 
     func testAppSettingsCorruptionFallsBackAndReports() throws {
