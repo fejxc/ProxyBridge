@@ -41,17 +41,19 @@ struct LogsView: View {
         return f
     }()
 
-    private var filtered: [LogEntry] {
-        model.logStore.entries.filter { entry in
+    private var filteredEntries: [LogEntry] {
+        let cutoff = timeScope.cutoff
+        return model.logStore.entries.filter { entry in
             if let levelFilter, entry.level != levelFilter { return false }
             if let profileFilter, entry.profileId != profileFilter { return false }
-            if let cutoff = timeScope.cutoff, entry.timestamp < cutoff { return false }
+            if let cutoff, entry.timestamp < cutoff { return false }
             if !searchText.isEmpty, !entry.message.localizedCaseInsensitiveContains(searchText) { return false }
             return true
         }
     }
 
     var body: some View {
+        let filtered = filteredEntries
         VStack(alignment: .leading, spacing: 16) {
             // 第一行：筛选。搜索框弹性占满剩余宽度；窄窗口下筛选优先保住。
             HStack(spacing: 10) {
@@ -114,12 +116,12 @@ struct LogsView: View {
                 Button {
                     model.copyLogsToPasteboard()
                 } label: {
-                    Label(model.settings.redactLogsOnCopy ? L10n.t("复制脱敏日志") : L10n.t("复制未脱敏日志"),
+                    Label(model.settings.redactLogsOnCopy ? L10n.t("复制脱敏日志") : L10n.t("复制日志"),
                           systemImage: "doc.on.doc")
                 }
                 .help(L10n.t(model.settings.redactLogsOnCopy
-                      ? "导出时再次遮挡 IP / 用户@主机 / 密钥路径 / 凭据（入库文本已脱敏）"
-                      : "入库文本已脱敏（不含主机与用户名）；此开关仅控制导出时的二次遮挡，可在通用设置中开启"))
+                      ? "复制时再次遮挡 IPv4、用户@主机、密钥路径和凭据"
+                      : "直接复制已保存的日志，保留入库时的遮挡"))
 
                 Button {
                     model.revealLogFile()
@@ -165,7 +167,7 @@ struct LogsView: View {
                 }
             }
 
-            InfoBlock(text: "日志入库前已过滤 ANSI 控制字符并遮挡密钥路径与凭据；复制时默认同时遮挡内网 IP 与 用户@主机。SSH stderr 不会被当作富文本解释执行。")
+            InfoBlock(text: "日志入库前会过滤 ANSI 控制字符，并遮挡匹配的密钥路径、凭据、IPv4 和用户@主机。分享前请检查是否仍有敏感信息。")
         }
         .onDisappear { clearedResetTask?.cancel() }
     }

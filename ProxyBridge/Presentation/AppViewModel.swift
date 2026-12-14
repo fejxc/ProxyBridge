@@ -145,11 +145,8 @@ final class AppViewModel {
     /// 每个 profile 的运行期私有状态：把此前十余个按 profileId 索引的平行字典
     /// 收敛为一个对象。收敛的结构性收益是删除 profile 时整对象移除即可——
     /// 不会再出现「tearDown 漏清某个键」一类遗漏（平行字典时代实际漏过八个键）。
-    /// 仅收内部字段；`snapshots` 保持独立字典（视图逐键观测），`connectedSince`
-    /// 虽被视图读取但经下方投影 facade 暴露，访问路径不变。
     private struct ProfileRuntimeState {
         var connectionEndpoint: LocalProxyEndpoint?      // 最近一次连接使用的本地端点（复制命令等展示跟随）
-        var connectedSince: Date?                        // 会话时长展示起点
         var upgradeAttemptAt: Date?                      // 动态→静态回升冷却
         var lastSeenVerifiedEndpointID: String?          // 连续两次扫描验证同一端点才升级
         var retargetAttempt: (endpointID: String, at: Date)?  // 端点切换尝试冷却
@@ -159,10 +156,8 @@ final class AppViewModel {
     }
     private var profileStates: [UUID: ProfileRuntimeState] = [:]
 
-    /// 视图观测面保持不变（MenuBarView 读取会话时长）：从状态对象投影，缺省即无会话。
-    var connectedSince: [UUID: Date] {
-        profileStates.compactMapValues(\.connectedSince)
-    }
+    /// 只在会话开始和结束时更新，避免视图观测重试、探测和日志节流等私有状态。
+    private(set) var connectedSince: [UUID: Date] = [:]
 
     // MARK: - 防休眠（P1/P2）
     private var keepAwakeFailureLogged = false
@@ -685,6 +680,7 @@ final class AppViewModel {
         // 运行期私有状态整对象移除：升级冷却、端点记录、通知任务、提示标记等
         // 全部键由结构保证一次清空（平行字典时代这里先后漏清过八个键）
         profileStates[id] = nil
+        connectedSince.removeValue(forKey: id)
         pendingStartupProfiles.remove(id)
         notifications.reset(id)
         finishPasswordPrompt(profileID: id)
@@ -1199,11 +1195,11 @@ final class AppViewModel {
         }
         // 会话时长（动态模式流量不可用时的诚实展示）
         if snap.sshProcessRunning, [.connected, .degraded].contains(snap.phase) {
-            if profileStates[snap.profileId]?.connectedSince == nil {
-                profileStates[snap.profileId, default: .init()].connectedSince = Date()
+            if connectedSince[snap.profileId] == nil {
+                connectedSince[snap.profileId] = Date()
             }
-        } else {
-            profileStates[snap.profileId]?.connectedSince = nil
+        } else if connectedSince[snap.profileId] != nil {
+            connectedSince.removeValue(forKey: snap.profileId)
         }
     }
 
@@ -1317,6 +1313,7 @@ final class AppViewModel {
         shutdownCompleted = true
         notifications.cancelAll()
         profileStates.removeAll()
+        connectedSince.removeAll()
         pendingStartupProfiles.removeAll()
         pendingPasswordProfileId = nil
         passwordPromptQueue.removeAll()

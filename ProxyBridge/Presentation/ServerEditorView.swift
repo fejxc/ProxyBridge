@@ -260,8 +260,6 @@ struct ServerEditorForm: View {
     @State private var savedConfirmation = false
     @State private var savedResetTask: Task<Void, Never>?
 
-    private var validation: ProfileValidation { ServerProfileRule.validate(profile) }
-
     private var hasUnsavedChanges: Bool {
         isNew || (baseline.map { profile != $0 } ?? false) || !upstreamPassword.isEmpty
     }
@@ -295,289 +293,320 @@ struct ServerEditorForm: View {
     }
 
     var body: some View {
+        let validation = ServerProfileRule.validate(profile)
         VStack(alignment: .leading, spacing: 16) {
             if needsReconnect && !isNew {
                 InfoBlock(text: "此服务器当前有活跃连接：修改主机 / 端口 / 认证 / 远程监听端口后，需断开并重连才能生效（旧隧道仍按旧配置运行）。")
             }
 
-            GroupBox(L10n.t("基本信息")) {
-                VStack(spacing: 14) {
-                    FormRow(label: "服务器名称", help: "1–40 字符，用于识别") {
-                        TextField(L10n.t("例如：实验室 GPU 服务器"), text: $profile.name)
-                    }
-                    FormRow(label: "SSH 主机", help: "IP 或域名；支持 IPv6 字面量（如 2001:db8::1，方括号输入会自动剥除）") {
-                        // [v6] 括号归一发生在模型层（ServerProfile.normalizedHost），
-                        // 闭合的瞬间表单即显示剥括号后的规范形式
-                        TextField(L10n.t("10.x.x.x、example.com 或 2001:db8::1"), text: $profile.host)
-                            .autocorrectionDisabled()
-                    }
-                    FormRow(label: "SSH 端口") {
-                        PortField(value: $profile.sshPort, prompt: "SSH 端口")
-                    }
-                    FormRow(label: "用户名") {
-                        TextField(L10n.t("SSH 用户名"), text: $profile.username)
-                            .autocorrectionDisabled()
-                    }
-                    FormRow(label: L10n.t("认证方式")) {
-                        Picker(L10n.t("认证方式"), selection: $profile.authMode) {
-                            ForEach(AuthenticationMode.allCases, id: \.self) { mode in
-                                Text(L10n.t(mode.displayName)).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                    }
-                    if profile.authMode == .password {
-                        FormRow(label: "SSH 密码", help: nil) {
-                            VStack(alignment: .leading, spacing: 8) {
-                                InfoBlock(text: "连接时会在面板中请求输入密码。勾选「记住密码」后密码存入本机钥匙串（系统加密存储），绝不写入 profiles.json 或日志；认证失败会自动清除已存密码。")
-                                Toggle(L10n.t("记住密码（存入本机钥匙串）"), isOn: Binding(
-                                    get: { profile.rememberPassword },
-                                    set: { on in
-                                        profile.rememberPassword = on
-                                        if !on { onForgetStoredPassword() }
-                                    }
-                                ))
-                                .toggleStyle(.checkbox)
-                                .font(.subheadline)
-                                if hasStoredPassword {
-                                    HStack(spacing: 8) {
-                                        Label(L10n.t("已记住密码（本机钥匙串）"), systemImage: "checkmark.seal.fill")
-                                            .font(.subheadline)
-                                            .foregroundStyle(Palette.green)
-                                        Button(L10n.t("忘记密码")) {
-                                            onForgetStoredPassword()
-                                        }
-                                        .buttonStyle(.link)
-                                        .font(.subheadline)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if profile.authMode == .identityFile {
-                        FormRow(label: "密钥路径", help: "仅引用本机私钥文件路径；不读取、不上传、不保存密钥内容。") {
-                            HStack(spacing: 8) {
-                                TextField("~/.ssh/id_ed25519", text: Binding(
-                                    get: { profile.identityFilePath ?? "" },
-                                    set: { profile.identityFilePath = $0.isEmpty ? nil : $0 }
-                                ))
-                                .autocorrectionDisabled()
-                                Button(L10n.t("浏览…")) { browseKeyFile() }
-                                    .controlSize(.small)
-                            }
-                        }
-                    }
-                }
-            }
-
-            GroupBox(L10n.t("连接与自愈")) {
-                VStack(spacing: 12) {
-                    FormRow(label: "自动重连") {
-                        Toggle(L10n.t("网络波动时自动恢复 SSH 连接"), isOn: $profile.reconnectEnabled)
-                            .controlSize(.small)
-                    }
-                    FormRow(label: "自动修复",
-                            help: "连接还在但业务通路反复失败（如探测多次超时）时，自动重建隧道尝试修复。与上面的自动重连相互独立：关闭自动重连后本开关仍然生效。") {
-                        Toggle(L10n.t("业务通路反复失败时自动重建隧道"), isOn: $profile.autoRepairEnabled)
-                            .controlSize(.small)
-                    }
-                    FormRow(label: "启动后连接") {
-                        Toggle(L10n.t("App 启动后，自动连接此服务器"), isOn: $profile.connectAtLaunch)
-                            .controlSize(.small)
-                    }
-                }
-            }
-
-            // 高级层：反向代理与端口设置。折叠态由状态标签解释实际模式，
-            // 校验或上游凭据出错时强制展开（binding get 端兜底），避免报错字段被藏起。
-            GroupBox {
-                DisclosureGroup(
-                    isExpanded: Binding(
-                        get: {
-                            advancedExpanded || !validation.errors.isEmpty
-                                || upstreamUsernameError != nil || upstreamPasswordError != nil
-                        },
-                        set: { advancedExpanded = $0 }
-                    )
-                ) {
-                VStack(spacing: 14) {
-                    FormRow(label: L10n.t("连接模式"), help: "自动模式优先使用真实验证通过的本地代理，否则切换到 OpenSSH 动态 SOCKS5。") {
-                        Picker(L10n.t("连接模式"), selection: $profile.connectionMode) {
-                            ForEach(ConnectionMode.allCases, id: \.self) { mode in
-                                Text(L10n.t(mode.displayName)).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .frame(minWidth: 190, alignment: .leading)
-                    }
-                    if profile.connectionMode != .reverseDynamic {
-                        FormRow(label: "静态转发端口", help: "Linux 127.0.0.1:<端口> 会转发到 Mac 上已验证的 HTTP、SOCKS5 或 Mixed 入口。") {
-                            loopbackPortField($profile.remotePort, prompt: "HTTP/SOCKS 端口")
-                        }
-                    }
-                    if profile.connectionMode != .staticForward {
-                        FormRow(label: "动态 SOCKS5 端口", help: "OpenSSH 原生反向动态转发；不需要 Mac 本地代理端口，只支持 TCP。") {
-                            loopbackPortField($profile.remoteSocksPort, prompt: "SOCKS5 端口")
-                        }
-                    }
-                    FormRow(label: L10n.t("HTTP 兼容入口"), help: "默认在 Linux 127.0.0.1:7890 提供 Codex HTTP_PROXY/HTTPS_PROXY；由 App 在 Mac 侧实现 HTTP 代理语义，服务器零依赖（无需安装 Privoxy）。不会安装软件或修改系统配置。") {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Toggle(L10n.t("提供 HTTP 入口（Codex 继续使用 7890）"), isOn: $profile.httpAdapterEnabled)
-                                .controlSize(.small)
-                            if profile.httpAdapterEnabled {
-                                loopbackPortField($profile.remoteHTTPPort, prompt: "HTTP 端口")
-                                Text(L10n.t("主路径验证通过后立即实测 HTTP CONNECT；入口异常时主路径不受影响。"))
-                                    .font(.footnote)
-                                    .foregroundStyle(Palette.muted)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                    }
-                    if profile.connectionMode != .reverseDynamic {
-                        FormRow(label: "流量统计 Relay", help: "仅用于静态转发；动态 SOCKS5 的 SSH 业务流量不通过此 Relay 统计。") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Toggle(L10n.t("固定本地 Relay 端口"), isOn: Binding(get: { profile.relayPort != nil }, set: { profile.relayPort = $0 ? 17997 : nil }))
-                            if profile.relayPort != nil {
-                                PortField(value: Binding(get: { profile.relayPort ?? 17997 }, set: { profile.relayPort = $0 }), prompt: "Relay 端口")
-                            }
-                        }
-                        }
-                    }
-                    FormRow(label: L10n.t("首选协议"), help: "自动检测模式下优先采用该协议的实测结果；手动模式以手动端点为准。") {
-                        Picker(L10n.t("首选协议"), selection: $profile.preferredProtocol) {
-                            Text("HTTP").tag(ProxyProtocol.http)
-                            Text("SOCKS5").tag(ProxyProtocol.socks5)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(minWidth: 180)
-                    }
-                    FormRow(label: L10n.t("上游代理认证"), help: "本地代理客户端开启认证时填写。用户名存入服务器配置，密码存 macOS 钥匙串（不进配置文件与日志）；HTTP 兼容入口与连接探测会代答认证。静态直通（关闭 HTTP 入口）不代答，需 Linux 侧自带凭据。") {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Toggle(L10n.t("本地代理需要认证"), isOn: Binding(
-                                get: { upstreamAuthEnabled },
-                                set: { enabled in
-                                    profile.upstreamAuthUsername = enabled ? "" : nil
-                                    if !enabled { upstreamPassword = "" }
-                                }
-                            )).controlSize(.small)
-                            if upstreamAuthEnabled {
-                                TextField(L10n.t("认证用户名"), text: Binding(
-                                    get: { profile.upstreamAuthUsername ?? "" },
-                                    set: { profile.upstreamAuthUsername = $0 }
-                                ))
-                                .textFieldStyle(.roundedBorder)
-                                .frame(minWidth: 220)
-                                if let error = upstreamUsernameError {
-                                    Text(L10n.t(error)).font(.footnote).foregroundStyle(Palette.red)
-                                }
-                                SecureField(
-                                    hasStoredUpstreamPassword ? L10n.t("已存于钥匙串（留空保持不变）") : L10n.t("认证密码"),
-                                    text: $upstreamPassword
-                                )
-                                .textFieldStyle(.roundedBorder)
-                                .frame(minWidth: 220)
-                                if let error = upstreamPasswordError {
-                                    Text(L10n.t(error)).font(.footnote).foregroundStyle(Palette.red)
-                                }
-                            }
-                        }
-                    }
-                    FormRow(label: "业务验证目标",
-                            help: "远端「已连接」结论基于对该目标的真实请求。留空使用默认目标 api.openai.com；填写你实际要用的服务地址（如 https://api.anthropic.com），验证通过才代表该业务可达。") {
-                        TextField(L10n.t("https://（可选）"), text: Binding(
-                            get: { profile.probeTargetURL ?? "" },
-                            set: { profile.probeTargetURL = $0.isEmpty ? nil : $0 }
-                        ))
-                        .textFieldStyle(.roundedBorder)
-                        .frame(minWidth: 300)
-                    }
-                }
-                .padding(.top, 12)
-                } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.t("反向代理与端口设置"))
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(Palette.ink)
-                        Text(proxySummary)
-                            .font(.footnote)
-                            .foregroundStyle(Palette.muted)
-                            .lineLimit(1)
-                            .help(proxySummary)
-                    }
-                }
-            }
-
+            basicInformation
+            recoveryOptions
+            advancedOptions(validation)
             InfoBlock(text: "注意：在共享 Linux 服务器上，即使只监听 127.0.0.1，同一服务器的其他本地用户进程也可能访问该端口。")
 
-            if !validation.errors.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(validation.errors, id: \.self) { err in
-                        Label(L10n.t(err), systemImage: "xmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(Palette.red)
-                    }
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel(L10n.t("校验错误：") + validation.errors.map { L10n.t($0) }.joined(separator: "；"))
-            }
-            if !validation.warnings.isEmpty {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(validation.warnings, id: \.self) { warn in
-                        Label(L10n.t(warn), systemImage: "exclamationmark.triangle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(Palette.orange)
-                    }
-                }
-            }
-
-            HStack(spacing: 10) {
-                Button(role: .destructive) {
-                    confirmDelete = true
-                } label: {
-                    Text(L10n.t("删除配置"))
-                }
-                .controlSize(.large)
-                .disabled(isNew)
-                .confirmationDialog(
-                    L10n.t("确定删除服务器「") + profile.name + L10n.t("」？"),
-                    isPresented: $confirmDelete,
-                    titleVisibility: .visible
-                ) {
-                    Button(L10n.t("删除（不可撤销）"), role: .destructive) { onDelete(profile) }
-                    Button(L10n.t("取消"), role: .cancel) {}
-                }
-
-                Spacer()
-                if savedConfirmation {
-                    Label(L10n.t("已保存"), systemImage: "checkmark.circle.fill")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(Palette.green)
-                }
-                if isNew {
-                    Button(L10n.t("放弃")) { onDiscard() }
-                        .controlSize(.large)
-                } else if hasUnsavedChanges {
-                    Button(L10n.t("还原修改")) {
-                        upstreamPassword = ""
-                        onRevert()
-                    }
-                    .controlSize(.large)
-                }
-                Button {
-                    if onSave(profile, upstreamSecretAction) {
-                        upstreamPassword = ""
-                        triggerSavedConfirmation()
-                    }
-                } label: {
-                    Text(L10n.t("保存更改"))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .disabled(!validation.isValid || upstreamUsernameError != nil || upstreamPasswordError != nil || (!isNew && !hasUnsavedChanges))
-                .keyboardShortcut(.defaultAction)
-            }
+            validationMessages(validation)
+            editorActions(validation)
         }
         .onDisappear { savedResetTask?.cancel() }
+    }
+
+    private var basicInformation: some View {
+        GroupBox(L10n.t("基本信息")) {
+            VStack(spacing: 14) {
+                FormRow(label: "服务器名称", help: "1–40 字符，用于识别") {
+                    TextField(L10n.t("例如：实验室 GPU 服务器"), text: $profile.name)
+                }
+                FormRow(label: "SSH 主机", help: "IP 或域名；支持 IPv6 字面量（如 2001:db8::1，方括号输入会自动剥除）") {
+                    // [v6] 括号归一发生在模型层（ServerProfile.normalizedHost），
+                    // 闭合的瞬间表单即显示剥括号后的规范形式
+                    TextField(L10n.t("10.x.x.x、example.com 或 2001:db8::1"), text: $profile.host)
+                        .autocorrectionDisabled()
+                }
+                FormRow(label: "SSH 端口") {
+                    PortField(value: $profile.sshPort, prompt: "SSH 端口")
+                }
+                FormRow(label: "用户名") {
+                    TextField(L10n.t("SSH 用户名"), text: $profile.username)
+                        .autocorrectionDisabled()
+                }
+                FormRow(label: L10n.t("认证方式")) {
+                    Picker(L10n.t("认证方式"), selection: $profile.authMode) {
+                        ForEach(AuthenticationMode.allCases, id: \.self) { mode in
+                            Text(L10n.t(mode.displayName)).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+                }
+                if profile.authMode == .password {
+                    FormRow(label: "SSH 密码", help: nil) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            InfoBlock(text: "连接时会在面板中请求输入密码。勾选「记住密码」后密码存入本机钥匙串（系统加密存储），绝不写入 profiles.json 或日志；认证失败会自动清除已存密码。")
+                            Toggle(L10n.t("记住密码（存入本机钥匙串）"), isOn: Binding(
+                                get: { profile.rememberPassword },
+                                set: { on in
+                                    profile.rememberPassword = on
+                                    if !on { onForgetStoredPassword() }
+                                }
+                            ))
+                            .toggleStyle(.checkbox)
+                            .font(.subheadline)
+                            if hasStoredPassword {
+                                HStack(spacing: 8) {
+                                    Label(L10n.t("已记住密码（本机钥匙串）"), systemImage: "checkmark.seal.fill")
+                                        .font(.subheadline)
+                                        .foregroundStyle(Palette.green)
+                                    Button(L10n.t("忘记密码")) {
+                                        onForgetStoredPassword()
+                                    }
+                                    .buttonStyle(.link)
+                                    .font(.subheadline)
+                                }
+                            }
+                        }
+                    }
+                }
+                if profile.authMode == .identityFile {
+                    FormRow(label: "密钥路径", help: "仅引用本机私钥文件路径；不读取、不上传、不保存密钥内容。") {
+                        HStack(spacing: 8) {
+                            TextField("~/.ssh/id_ed25519", text: Binding(
+                                get: { profile.identityFilePath ?? "" },
+                                set: { profile.identityFilePath = $0.isEmpty ? nil : $0 }
+                            ))
+                            .autocorrectionDisabled()
+                            Button(L10n.t("浏览…")) { browseKeyFile() }
+                                .controlSize(.small)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var recoveryOptions: some View {
+        GroupBox(L10n.t("连接与自愈")) {
+            VStack(spacing: 12) {
+                FormRow(label: "自动重连") {
+                    Toggle(L10n.t("网络波动时自动恢复 SSH 连接"), isOn: $profile.reconnectEnabled)
+                        .controlSize(.small)
+                }
+                FormRow(label: "自动修复",
+                        help: "连接还在但业务通路反复失败（如探测多次超时）时，自动重建隧道尝试修复。与上面的自动重连相互独立：关闭自动重连后本开关仍然生效。") {
+                    Toggle(L10n.t("业务通路反复失败时自动重建隧道"), isOn: $profile.autoRepairEnabled)
+                        .controlSize(.small)
+                }
+                FormRow(label: "启动后连接") {
+                    Toggle(L10n.t("App 启动后，自动连接此服务器"), isOn: $profile.connectAtLaunch)
+                        .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var forwardingFields: some View {
+        FormRow(label: L10n.t("连接模式"), help: "自动模式优先使用真实验证通过的本地代理，否则切换到 OpenSSH 动态 SOCKS5。") {
+            Picker(L10n.t("连接模式"), selection: $profile.connectionMode) {
+                ForEach(ConnectionMode.allCases, id: \.self) { mode in
+                    Text(L10n.t(mode.displayName)).tag(mode)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(minWidth: 190, alignment: .leading)
+        }
+        if profile.connectionMode != .reverseDynamic {
+            FormRow(label: "静态转发端口", help: "Linux 127.0.0.1:<端口> 会转发到 Mac 上已验证的 HTTP、SOCKS5 或 Mixed 入口。") {
+                loopbackPortField($profile.remotePort, prompt: "HTTP/SOCKS 端口")
+            }
+        }
+        if profile.connectionMode != .staticForward {
+            FormRow(label: "动态 SOCKS5 端口", help: "OpenSSH 原生反向动态转发；不需要 Mac 本地代理端口，只支持 TCP。") {
+                loopbackPortField($profile.remoteSocksPort, prompt: "SOCKS5 端口")
+            }
+        }
+        FormRow(label: L10n.t("HTTP 兼容入口"), help: "默认在 Linux 127.0.0.1:7890 提供 Codex HTTP_PROXY/HTTPS_PROXY；由 App 在 Mac 侧实现 HTTP 代理语义，服务器零依赖（无需安装 Privoxy）。不会安装软件或修改系统配置。") {
+            VStack(alignment: .leading, spacing: 7) {
+                Toggle(L10n.t("提供 HTTP 入口（Codex 继续使用 7890）"), isOn: $profile.httpAdapterEnabled)
+                    .controlSize(.small)
+                if profile.httpAdapterEnabled {
+                    loopbackPortField($profile.remoteHTTPPort, prompt: "HTTP 端口")
+                    Text(L10n.t("主路径验证通过后立即实测 HTTP CONNECT；入口异常时主路径不受影响。"))
+                        .font(.footnote)
+                        .foregroundStyle(Palette.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        if profile.connectionMode != .reverseDynamic {
+            FormRow(label: "流量统计 Relay", help: "仅用于静态转发；动态 SOCKS5 的 SSH 业务流量不通过此 Relay 统计。") {
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(L10n.t("固定本地 Relay 端口"), isOn: Binding(get: { profile.relayPort != nil }, set: { profile.relayPort = $0 ? 17997 : nil }))
+                if profile.relayPort != nil {
+                    PortField(value: Binding(get: { profile.relayPort ?? 17997 }, set: { profile.relayPort = $0 }), prompt: "Relay 端口")
+                }
+            }
+            }
+        }
+        FormRow(label: L10n.t("首选协议"), help: "自动检测模式下优先采用该协议的实测结果；手动模式以手动端点为准。") {
+            Picker(L10n.t("首选协议"), selection: $profile.preferredProtocol) {
+                Text("HTTP").tag(ProxyProtocol.http)
+                Text("SOCKS5").tag(ProxyProtocol.socks5)
+            }
+            .pickerStyle(.segmented)
+            .frame(minWidth: 180)
+        }
+    }
+
+    private var upstreamAuthentication: some View {
+        FormRow(label: L10n.t("上游代理认证"), help: "本地代理客户端开启认证时填写。用户名存入服务器配置，密码存 macOS 钥匙串（不进配置文件与日志）；HTTP 兼容入口与连接探测会代答认证。静态直通（关闭 HTTP 入口）不代答，需 Linux 侧自带凭据。") {
+            VStack(alignment: .leading, spacing: 7) {
+                Toggle(L10n.t("本地代理需要认证"), isOn: Binding(
+                    get: { upstreamAuthEnabled },
+                    set: { enabled in
+                        profile.upstreamAuthUsername = enabled ? "" : nil
+                        if !enabled { upstreamPassword = "" }
+                    }
+                )).controlSize(.small)
+                if upstreamAuthEnabled {
+                    TextField(L10n.t("认证用户名"), text: Binding(
+                        get: { profile.upstreamAuthUsername ?? "" },
+                        set: { profile.upstreamAuthUsername = $0 }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 220)
+                    if let error = upstreamUsernameError {
+                        Text(L10n.t(error)).font(.footnote).foregroundStyle(Palette.red)
+                    }
+                    SecureField(
+                        hasStoredUpstreamPassword ? L10n.t("已存于钥匙串（留空保持不变）") : L10n.t("认证密码"),
+                        text: $upstreamPassword
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minWidth: 220)
+                    if let error = upstreamPasswordError {
+                        Text(L10n.t(error)).font(.footnote).foregroundStyle(Palette.red)
+                    }
+                }
+            }
+        }
+    }
+
+    private var probeTarget: some View {
+        FormRow(label: "业务验证目标",
+                help: "远端「已连接」结论基于对该目标的真实请求。留空使用默认目标 api.openai.com；填写你实际要用的服务地址（如 https://api.anthropic.com），验证通过才代表该业务可达。") {
+            TextField(L10n.t("https://（可选）"), text: Binding(
+                get: { profile.probeTargetURL ?? "" },
+                set: { profile.probeTargetURL = $0.isEmpty ? nil : $0 }
+            ))
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 300)
+        }
+    }
+
+    private func advancedOptions(_ validation: ProfileValidation) -> some View {
+        // 高级层：反向代理与端口设置。折叠态由状态标签解释实际模式，
+        // 校验或上游凭据出错时强制展开（binding get 端兜底），避免报错字段被藏起。
+        GroupBox {
+            DisclosureGroup(
+                isExpanded: Binding(
+                    get: {
+                        advancedExpanded || !validation.errors.isEmpty
+                            || upstreamUsernameError != nil || upstreamPasswordError != nil
+                    },
+                    set: { advancedExpanded = $0 }
+                )
+            ) {
+                VStack(spacing: 14) {
+                    forwardingFields
+                    upstreamAuthentication
+                    probeTarget
+                }
+                .padding(.top, 12)
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("反向代理与端口设置"))
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(Palette.ink)
+                    Text(proxySummary)
+                        .font(.footnote)
+                        .foregroundStyle(Palette.muted)
+                        .lineLimit(1)
+                        .help(proxySummary)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func validationMessages(_ validation: ProfileValidation) -> some View {
+        if !validation.errors.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(validation.errors, id: \.self) { err in
+                    Label(L10n.t(err), systemImage: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.red)
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(L10n.t("校验错误：") + validation.errors.map { L10n.t($0) }.joined(separator: "；"))
+        }
+        if !validation.warnings.isEmpty {
+            VStack(alignment: .leading, spacing: 5) {
+                ForEach(validation.warnings, id: \.self) { warn in
+                    Label(L10n.t(warn), systemImage: "exclamationmark.triangle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(Palette.orange)
+                }
+            }
+        }
+    }
+
+    private func editorActions(_ validation: ProfileValidation) -> some View {
+        HStack(spacing: 10) {
+            Button(role: .destructive) {
+                confirmDelete = true
+            } label: {
+                Text(L10n.t("删除配置"))
+            }
+            .controlSize(.large)
+            .disabled(isNew)
+            .confirmationDialog(
+                L10n.t("确定删除服务器「") + profile.name + L10n.t("」？"),
+                isPresented: $confirmDelete,
+                titleVisibility: .visible
+            ) {
+                Button(L10n.t("删除（不可撤销）"), role: .destructive) { onDelete(profile) }
+                Button(L10n.t("取消"), role: .cancel) {}
+            }
+
+            Spacer()
+            if savedConfirmation {
+                Label(L10n.t("已保存"), systemImage: "checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(Palette.green)
+            }
+            if isNew {
+                Button(L10n.t("放弃")) { onDiscard() }
+                    .controlSize(.large)
+            } else if hasUnsavedChanges {
+                Button(L10n.t("还原修改")) {
+                    upstreamPassword = ""
+                    onRevert()
+                }
+                .controlSize(.large)
+            }
+            Button {
+                if onSave(profile, upstreamSecretAction) {
+                    upstreamPassword = ""
+                    triggerSavedConfirmation()
+                }
+            } label: {
+                Text(L10n.t("保存更改"))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(!validation.isValid || upstreamUsernameError != nil || upstreamPasswordError != nil || (!isNew && !hasUnsavedChanges))
+            .keyboardShortcut(.defaultAction)
+        }
     }
 
     private func triggerSavedConfirmation() {

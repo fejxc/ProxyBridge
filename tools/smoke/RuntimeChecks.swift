@@ -448,6 +448,16 @@ extension SmokeMain {
         prompt.scan(ordinary)
         let rescanned = await waitSmokeUntil { prompt.state == .fetched(trust.records) }
         check("D23c", "重新扫描后仅允许确认一次", rescanned && prompt.confirm(ordinary) && !prompt.confirm(ordinary) && trust.writes == 1)
+        var live = TunnelSnapshot.idle(startup.id)
+        live.phase = .connected
+        live.sshProcessRunning = true
+        startupSpy.emit(live)
+        let since = model.connectedSince[startup.id]
+        live.phase = .degraded
+        startupSpy.emit(live)
+        check("D23d", "同一 SSH 会话降级后持续计时", since != nil && model.connectedSince[startup.id] == since)
+        startupSpy.disconnect(profileID: startup.id)
+        check("D23e", "断开连接清除会话起点", model.connectedSince[startup.id] == nil)
         model.shutdown()
     }
 }
