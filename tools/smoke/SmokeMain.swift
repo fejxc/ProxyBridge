@@ -40,6 +40,7 @@ struct SmokeMain {
         await relayRetargetChecks()
         await tunnelCoordinatorChecks()
         await featureChecks()
+        await processHandleRegressionChecks()
         loopbackGuardChecks()
 
         print("----------------------------------------")
@@ -61,6 +62,87 @@ struct SmokeMain {
             failed += 1
             print("FAIL  \(id)  \(name)")
         }
+    }
+
+    // PH03 起补充 FeatureChecks 中的 PH01/02。只启动本地、可自行退出的短命进程。
+    @MainActor
+    static func processHandleRegressionChecks() async {
+        func shell(_ script: String) -> FoundationSSHProcessHandle {
+            FoundationSSHProcessHandle(arguments: ["-c", script], environment: ["PATH": "/bin"],
+                                       executableURL: URL(fileURLWithPath: "/bin/sh"))
+        }
+
+        // 大于管道容量，两路在退出前最后一次写入都不带换行。轮询与回调均须看见完整尾部。
+        let burst = shell("printf '%0131072d' 0; printf '%0131072d' 0 >&2; printf end; printf err >&2; exit 23")
+        let burstDone = ExitBox()
+        burst.onExit = { [weak burst] code in
+            guard let burst else { return }
+            burst.closeResources() // 回调重入关闭与查询
+            burstDone.record(!burst.isRunning && burst.exitCode == code && burst.stdoutTail.hasSuffix("end")
+                && burst.stderrTail.hasSuffix("err") ? code : -1)
+        }
+        try? burst.start()
+        let stopped = await waitSmokeUntil { !burst.isRunning }
+        let complete = burst.exitCode == 23
+            && burst.stdoutTail == String(repeating: "0", count: 8192 - 3) + "end"
+            && burst.stderrTail == String(repeating: "0", count: 16384 - 3) + "err"
+        let notified = await waitSmokeUntil { burstDone.value != nil }
+        check("PH03", "双管道大输出保留末段，退出状态与回调均晚于排空", stopped && complete && notified && burstDone.value == 23)
+        if burst.isRunning { burst.forceTerminate() }
+
+        // 两个写端都被后代持有，退出不应串行等两次 EOF。
+        let inherited = shell("sleep 2 & printf last; printf error >&2; exit 7")
+        let inheritedDone = ExitBox()
+        inherited.onExit = { inheritedDone.record($0) }
+        try? inherited.start()
+        let prompt = await waitSmokeUntil(timeout: 1) { inheritedDone.value != nil }
+        check("PH04", "后代持有两路写端仍及时回调，保留无换行末段",
+              prompt && inheritedDone.value == 7 && inherited.stdoutTail == "last" && inherited.stderrTail == "error")
+
+        // 先确认 TERM 确实被同一子进程接收，然后才升级。
+        let stubborn = shell("trap 'printf term' TERM; printf ready; for i in 1 2 3 4 5; do sleep 0.2; done; exit 4")
+        try? stubborn.start()
+        let ready = await waitSmokeUntil { stubborn.stdoutTail == "ready" }
+        stubborn.terminate()
+        let received = await waitSmokeUntil { stubborn.stdoutTail == "readyterm" }
+        stubborn.forceTerminate()
+        let killed = await waitSmokeUntil { !stubborn.isRunning }
+        check("PH05", "同一进程忽略 TERM 后可升级 SIGKILL", ready && received && killed && stubborn.exitCode == SIGKILL)
+
+        // exec 保留 PID，但改变 audit token 的版本。若升级时重取令牌或回退到裸 PID，该用例会被误杀。
+        let replaced = shell("""
+            trap 'exec /bin/sh -c "printf replaced; sleep 0.5; exit 37"' TERM
+            printf ready; for i in 1 2 3 4 5; do sleep 0.2; done; exit 4
+            """)
+        try? replaced.start()
+        let first = await waitSmokeUntil { replaced.stdoutTail == "ready" }
+        replaced.terminate()
+        let changed = await waitSmokeUntil { replaced.stdoutTail.hasSuffix("replaced") && replaced.isRunning }
+        replaced.forceTerminate()
+        let exited = await waitSmokeUntil { !replaced.isRunning }
+        check("PH06", "TERM 后同 PID 执行 exec，旧令牌不得强杀新映像", first && changed && exited && replaced.exitCode == 37)
+
+        let closing = shell("printf cached; sleep 0.1; exit 12")
+        let callbacks = DispatchSemaphore(value: 0)
+        closing.onExit = { _ in callbacks.signal() }
+        try? closing.start()
+        let cached = await waitSmokeUntil { closing.stdoutTail == "cached" }
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<32 {
+                group.addTask {
+                    closing.closeResources()
+                    _ = closing.stderrTail
+                    _ = closing.exitCode
+                }
+            }
+        }
+        let once = await waitSmokeUntil { callbacks.wait(timeout: .now()) == .success }
+        closing.terminate()
+        closing.forceTerminate()
+        closing.closeResources()
+        check("PH07", "并发关闭不丢缓存，退出回调一次，终态重复发送信号无害",
+              cached && once && callbacks.wait(timeout: .now()) == .timedOut
+                  && closing.exitCode == 12 && closing.stdoutTail == "cached")
     }
 
     // 密码认证改走 SSH_ASKPASS（OpenSSH ≥ 8.4 force 模式）：真实执行 helper

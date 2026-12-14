@@ -730,7 +730,7 @@ extension SmokeMain {
         // 构造残留：后台子进程只继承 stderr 写端（stdout/stdin 指向
         // /dev/null），主 shell 退出后写端仍被持有，EOF 永不到达。
         let stranded = FoundationSSHProcessHandle(
-            arguments: ["-c", "echo early >&2; sleep 8 2>/dev/null & exit 0"],
+            arguments: ["-c", "echo early >&2; sleep 3 >/dev/null & exit 0"],
             environment: ["PATH": "/bin"],
             executableURL: URL(fileURLWithPath: "/bin/sh")
         )
@@ -739,7 +739,7 @@ extension SmokeMain {
         try? stranded.start()
         // 给排空留出时间：残留写端在场时，收尾必须在 ≈1 秒超时内返回
         // 并派发 onExit（旧实现在此无限阻塞，onExit 永不派发）
-        let strandedExited = await waitSmokeUntil(timeout: 6) { strandedExit.value != nil }
+        let strandedExited = await waitSmokeUntil(timeout: 1.5) { strandedExit.value != nil }
         // 退出后查询必须立即可用（不被排空阻塞）
         let queryFresh = stranded.isRunning == false
             && stranded.exitCode != nil
@@ -747,7 +747,7 @@ extension SmokeMain {
         check("PH02", "残留写端子进程：onExit 限时派发且查询不阻塞（无死锁）",
               strandedExited && queryFresh)
         stranded.closeResources()
-        // 清理：确保测试不留下 sleep 子进程
+        // 后台 sleep 自行到期，若主进程仍未退出则清理主进程
         if stranded.isRunning { stranded.forceTerminate() }
     }
 }

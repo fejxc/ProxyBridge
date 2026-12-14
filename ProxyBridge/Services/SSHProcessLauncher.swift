@@ -1,8 +1,8 @@
 import Foundation
 import Darwin
 
-/// 一个可等待退出的 SSH 进程句柄抽象（测试注入 fake / 生产 Foundation.Process）。
-/// Sendable：句柄需跨隔离域（ detached Task 中 SIGKILL 升级）使用；实现均为锁保护/不可变。
+/// 一个可等待退出的 SSH 进程句柄抽象（测试注入 fake / 生产直启 ssh）。
+/// Sendable：句柄需跨隔离域（ detached Task 中 SIGKILL 升级）使用；实现须同步访问状态。
 protocol SSHProcessHandle: AnyObject, Sendable {
     /// 进程退出回调（任意线程触发；实现方保证只回调一次）。
     var onExit: (@Sendable (Int32) -> Void)? { get set }
@@ -61,204 +61,221 @@ enum SSHProcessLauncher {
     }
 }
 
-/// Foundation.Process 句柄。线程安全：状态经 NSLock 保护，退出回调只发一次。
-/// stdin 立即 EOF：-N 隧道与一次性命令都不需要 stdin，杜绝任何交互挂起
-/// （密码由 SSH_ASKPASS helper 提供，主机密钥校验强制 yes，均无交互路径）。
+/// 保留原句柄接口。直接启动和回收子进程，避免 Foundation.Process 在取得
+/// audit token 之前异步回收 PID。状态、非阻塞读取及关闭都在同一串行队列。
 final class FoundationSSHProcessHandle: SSHProcessHandle, @unchecked Sendable {
-    var onExit: (@Sendable (Int32) -> Void)?
-
-    private let process = Process()
-    private let lock = NSLock()
-    private var stderrData = Data()
-    private var stdoutData = Data()
-    private var fired = false
-    private var resourcesClosed = false
-    private let stderrLimit = 16 * 1024
-    private let stdoutLimit = 8 * 1024
-    private let stderrPipe = Pipe()
-    private let stdoutPipe = Pipe()
+    private let queue = DispatchQueue(label: "ProxyBridge.ssh.process")
+    private let executableURL: URL
+    private let arguments: [String]
+    private let environment: [String: String]
+    private var callback: (@Sendable (Int32) -> Void)?
+    private var exitSource: DispatchSourceProcess?
+    private var token: audit_token_t?
+    private var status: Int32?
+    private let stderr = Output(limit: 16 * 1024)
+    private let stdout = Output(limit: 8 * 1024)
 
     init(
         arguments: [String],
         environment: [String: String],
         executableURL: URL = SSHCommandBuilder.executableURL
     ) {
-        process.executableURL = executableURL
-        process.arguments = arguments
-        process.environment = environment
-        let stdin = Pipe()
-        stdin.fileHandleForWriting.closeFile()
-        process.standardInput = stdin
-        process.standardError = stderrPipe
-        process.standardOutput = stdoutPipe
+        self.executableURL = executableURL
+        self.arguments = arguments
+        self.environment = environment
     }
 
-    var isRunning: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return process.isRunning
+    var onExit: (@Sendable (Int32) -> Void)? {
+        get { queue.sync { callback } }
+        set { queue.sync { callback = newValue } }
     }
 
-    var exitCode: Int32? {
-        lock.lock()
-        defer { lock.unlock() }
-        return process.isRunning ? nil : process.terminationStatus
-    }
-
-    var stderrTail: String {
-        tail(of: \.stderrData, limit: stderrLimit)
-    }
-
-    var stdoutTail: String {
-        tail(of: \.stdoutData, limit: stdoutLimit)
-    }
-
-    private func tail(of keyPath: ReferenceWritableKeyPath<FoundationSSHProcessHandle, Data>, limit: Int) -> String {
-        lock.lock()
-        defer { lock.unlock() }
-        let data = self[keyPath: keyPath]
-        let limited = data.count > limit ? data.suffix(limit) : data
-        return String(decoding: limited, as: UTF8.self)
-    }
+    var isRunning: Bool { queue.sync { exitSource != nil } }
+    var exitCode: Int32? { queue.sync { status } }
+    var stderrTail: String { queue.sync { stderr.tail } }
+    var stdoutTail: String { queue.sync { stdout.tail } }
 
     func start() throws {
-        // 可读回调与退出收尾共用同一把锁：终止时的收尾读取与在途
-        // availableData 并发读同一 FileHandle 既不线程安全，也会让最后一段
-        // stderr（恰是分类关键特征）在 onExit 派发后才到达而丢失。
-        stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
+        try queue.sync {
+            guard exitSource == nil, status == nil else { throw POSIXError(.EALREADY) }
+            let out = Pipe(), err = Pipe()
+            defer {
+                out.fileHandleForWriting.closeFile()
+                err.fileHandleForWriting.closeFile()
             }
-            self.appendLocked(data, to: \.stderrData)
-        }
-        stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self else { return }
-            self.lock.lock()
-            defer { self.lock.unlock() }
-            let data = handle.availableData
-            if data.isEmpty {
-                handle.readabilityHandler = nil
-                return
-            }
-            self.appendLocked(data, to: \.stdoutData)
-        }
-        process.terminationHandler = { [weak self] process in
-            guard let self else { return }
-            // 收尾必须在锁外：ssh 可能派生继承管道写端的子进程（ProxyCommand、
-            // ControlMaster、远端命令 fork 残留），EOF 永不到达时收尾读取会
-            // 阻塞——持锁执行会让主线程上所有 isRunning/exitCode/stderrTail
-            // 查询（协调器宽限循环每 100ms 一次）全部卡死。
-            // 末段 stderr 的保全由「关写端 + 限时排空」保证（见
-            // drainPipelinesAfterExit）；即便排空被残留子进程拖满超时，
-            // onExit 照常派发（已缓冲数据完整），错误分类不受影响。
-            self.drainPipelinesAfterExit()
-            let code = process.terminationStatus
-            if self.markExited() {
-                self.onExit?(code)
-            }
-            // 退出即释放管道 fd：不等对象释放兜底——ssh 派生的残留子进程
-            // 可能长期持有写端，延迟释放会让 fd 随会话次数累积。
-            // 缓冲数据已在排空中保全，关闭读端不影响 stderrTail/stdoutTail。
-            self.closeResources()
-        }
-        try process.run()
-    }
-
-    /// 进程退出后的管道收尾（锁外执行）：
-    /// 1. 停掉异步读取并关闭本端写端副本（若没有残留子进程持有写端，
-    ///    EOF 立即到达，排空一步完成）；
-    /// 2. 限时排空：用 poll 判定可读性后再 availableData（availableData
-    ///    在残留写端存在且无新数据时会阻塞至有新数据，绝不能直接调）；
-    ///    全程不持锁等待，markExited/onExit 不被排空阻塞。
-    /// 末段 stderr 的保全靠「关写端 + EOF 排空」：正常 ssh 退出路径数据完整；
-    /// 异常残留只损失末段，不损失可用性（onExit 照常派发）。
-    private func drainPipelinesAfterExit() {
-        lock.lock()
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        stderrPipe.fileHandleForWriting.closeFile()
-        stdoutPipe.fileHandleForWriting.closeFile()
-        lock.unlock()
-        drainWithTimeout(stderrPipe.fileHandleForReading, into: \.stderrData)
-        drainWithTimeout(stdoutPipe.fileHandleForReading, into: \.stdoutData)
-    }
-
-    /// 限时排空：poll 判定可读性（≤50ms）→ 可读才 availableData（此时
-    /// 必有数据，不阻塞）→ 追加；EOF（poll 返回 POLLHUP/POLLERR 或
-    /// availableData 空）即结束；总时长超过 1 秒放弃。残留写端在场时
-    /// 最多损失末段数据，onExit 与查询接口不受影响。
-    private func drainWithTimeout(_ handle: FileHandle, into keyPath: ReferenceWritableKeyPath<FoundationSSHProcessHandle, Data>) {
-        let deadline = DispatchTime.now() + 1.0
-        while DispatchTime.now() < deadline {
-            var pollResult = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
-            let pollOK = withUnsafeMutablePointer(to: &pollResult) { ptr in
-                ptr.withMemoryRebound(to: pollfd.self, capacity: 1) { poll($0, 1, 0) }
-            }
-            guard pollOK == 0 else { break } // poll 失败：放弃排空
-            if (pollResult.revents & Int16(POLLIN)) != 0 {
-                lock.lock()
-                let data = handle.availableData // 已判定可读：不阻塞
-                appendLocked(data, to: keyPath)
-                lock.unlock()
-                if data.isEmpty { break } // EOF
-            } else if (pollResult.revents & (Int16(POLLHUP) | Int16(POLLERR))) != 0 {
-                break // 写端全部关闭且无数据：EOF
-            } else {
-                usleep(20_000) // 20ms 后再探
-            }
+            try Self.nonblocking(out.fileHandleForReading)
+            try Self.nonblocking(err.fileHandleForReading)
+            let pid = try spawn(stdout: out.fileHandleForWriting.fileDescriptor,
+                                stderr: err.fileHandleForWriting.fileDescriptor)
+            stdout.watch(out.fileHandleForReading, on: queue)
+            stderr.watch(err.fileHandleForReading, on: queue)
+            // 即便协调器已放掉句柄，也要保活到退出收尾（含延迟 SIGKILL）。
+            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
+            exitSource = source
+            source.setEventHandler { self.reap(pid) }
+            source.activate()
         }
     }
 
-    /// 显式释放管道资源（幂等）。协调器在会话终态路径调用，
-    /// 不依赖对象释放兜底；closeFile 对已关闭句柄无害。
+    /// 本应用不使用全局 wait(-1)。正常 SIGCHLD 语义下，waitid 回收前子进程
+    /// 即使已退出，其 PID 也不会复用。若系统配置了自动回收，则不启动。
+    private func spawn(stdout: Int32, stderr: Int32) throws -> pid_t {
+        var disposition = sigaction()
+        guard sigaction(SIGCHLD, nil, &disposition) == 0,
+              disposition.__sigaction_u.__sa_handler == nil,
+              disposition.sa_flags & SA_NOCLDWAIT == 0 else { throw POSIXError(.ECHILD) }
+
+        func check(_ result: Int32) throws {
+            if result != 0 { throw POSIXError(POSIXErrorCode(rawValue: result) ?? .EIO) }
+        }
+        var actions: posix_spawn_file_actions_t?
+        try check(posix_spawn_file_actions_init(&actions))
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        try check(posix_spawn_file_actions_adddup2(&actions, stdout, STDOUT_FILENO))
+        try check(posix_spawn_file_actions_adddup2(&actions, stderr, STDERR_FILENO))
+        // -N 与一次性命令都不与 stdin 交互，密码走 SSH_ASKPASS。
+        try check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0))
+
+        var attributes: posix_spawnattr_t?
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+        let flags = POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGMASK
+        try check(posix_spawnattr_setflags(&attributes, Int16(flags)))
+        try check(posix_spawnattr_setpgroup(&attributes, 0))
+        var mask = sigset_t()
+        try check(posix_spawnattr_setsigmask(&attributes, &mask))
+
+        let path = executableURL.path
+        let argv = ([path] + arguments).map { strdup($0) } + [nil]
+        let envp = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+        defer {
+            for ptr in argv { free(ptr) }
+            for ptr in envp { free(ptr) }
+        }
+        guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { throw POSIXError(.ENOMEM) }
+        var pid: pid_t = 0
+        try check(posix_spawn(&pid, path, &actions, &attributes, argv, envp))
+        return pid
+    }
+
+    private static func auditToken(for pid: pid_t) -> audit_token_t? {
+        let ownTask = task_self_trap()
+        defer { mach_port_deallocate(ownTask, ownTask) }
+        var task = mach_port_name_t()
+        guard task_name_for_pid(ownTask, pid, &task) == KERN_SUCCESS else { return nil }
+        defer { mach_port_deallocate(ownTask, task) }
+        var token = audit_token_t()
+        let capacity = MemoryLayout<audit_token_t>.size / MemoryLayout<integer_t>.size
+        var count = mach_msg_type_number_t(capacity)
+        let result = withUnsafeMutablePointer(to: &token) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+                task_info(task, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS && count == capacity ? token : nil
+    }
+
+    func terminate() { send(SIGTERM) }
+    func forceTerminate() { send(SIGKILL) }
+
+    /// NOTE_EXIT 只通知退出。与唯一的回收者串行，首次发信号时绑定仍由本句柄
+    /// 持有的子进程（允许启动脚本先 exec）。升级必须复用同一 token，由内核
+    /// 在发送时校验 PID 版本。无令牌、exec 换代或拒绝时绝不退回 kill(pid)。
+    private func send(_ signal: Int32) {
+        queue.sync {
+            guard let source = exitSource else { return }
+            let pid = pid_t(source.handle)
+            var info = siginfo_t()
+            guard waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0,
+                  info.si_pid == 0 else { return }
+            if token == nil { token = Self.auditToken(for: pid) }
+            guard var identity = token else { return }
+            _ = proc_signal_with_audittoken(&identity, signal)
+        }
+    }
+
+    private func reap(_ pid: pid_t) {
+        guard exitSource != nil else { return }
+        token = nil
+        var info = siginfo_t()
+        let result = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG)
+        if (result < 0 && errno == EINTR) || (result == 0 && info.si_pid == 0) {
+            // NOTE_EXIT 有可能先于可回收状态到达，不阻塞队列或主线程查询。
+            queue.asyncAfter(deadline: .now() + .milliseconds(10)) { self.reap(pid) }
+            return
+        }
+        stderr.finish()
+        stdout.finish()
+        // SSHRemoteProbe 等直接轮询 isRunning，必须在两路末段可见后再公布退出。
+        let code = result == 0 ? info.si_status : 255
+        status = code
+        exitSource?.cancel()
+        exitSource = nil
+        if let notify = callback {
+            callback = nil
+            DispatchQueue.global().async { notify(code) } // 允许回调重入查询和关闭
+        }
+    }
+
     func closeResources() {
-        lock.lock()
-        guard !resourcesClosed else { lock.unlock(); return }
-        resourcesClosed = true
-        lock.unlock()
-        stderrPipe.fileHandleForReading.readabilityHandler = nil
-        stdoutPipe.fileHandleForReading.readabilityHandler = nil
-        stderrPipe.fileHandleForReading.closeFile()
-        stdoutPipe.fileHandleForReading.closeFile()
-        stderrPipe.fileHandleForWriting.closeFile()
-        stdoutPipe.fileHandleForWriting.closeFile()
+        queue.sync {
+            stderr.finish()
+            stdout.finish()
+        }
     }
 
-    /// 调用方已持有 lock。
-    private func appendLocked(_ data: Data, to keyPath: ReferenceWritableKeyPath<FoundationSSHProcessHandle, Data>) {
-        var buffer = self[keyPath: keyPath]
-        buffer.append(data)
-        let limit = keyPath == \.stderrData ? stderrLimit : stdoutLimit
-        self[keyPath: keyPath] = Data(buffer.suffix(limit))
+    private static func nonblocking(_ handle: FileHandle) throws {
+        let fd = handle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 
-    private func markExited() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !fired else { return false }
-        fired = true
-        return true
-    }
+    /// 每路只有一个读取者。取消处理器独占 close，杜绝在途读取命中复用的 fd。
+    private final class Output {
+        private let limit: Int
+        private var data = Data()
+        private var source: DispatchSourceRead?
+        var tail: String { String(decoding: data, as: UTF8.self) }
 
-    func terminate() {
-        lock.lock()
-        let running = process.isRunning
-        lock.unlock()
-        if running { process.terminate() } // SIGTERM
-    }
+        init(limit: Int) { self.limit = limit }
 
-    func forceTerminate() {
-        lock.lock()
-        let pid = process.processIdentifier
-        let running = process.isRunning
-        lock.unlock()
-        if running && pid > 0 {
-            kill(pid, SIGKILL) // 仅作用于本 App 拥有的这一个 PID
+        func watch(_ handle: FileHandle, on queue: DispatchQueue) {
+            let reader = DispatchSource.makeReadSource(fileDescriptor: handle.fileDescriptor, queue: queue)
+            source = reader
+            reader.setEventHandler { [weak self] in self?.drain() }
+            reader.setCancelHandler { handle.closeFile() }
+            reader.activate()
+        }
+
+        func finish() {
+            drain()
+            source?.cancel()
+            source = nil
+        }
+
+        // O_NONBLOCK 直接取代 poll + availableData，HUP 时也先读完已有字节。
+        // EOF 或 EAGAIN 即停，无需等残留子进程关闭写端。每轮上限 256 KiB
+        // 超过 macOS 管道容量，也避免连续输出的后代饿死另一管道或退出回调。
+        private func drain() {
+            guard let source else { return }
+            var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+            for _ in 0..<16 {
+                let n = buffer.withUnsafeMutableBytes { read(Int32(source.handle), $0.baseAddress, $0.count) }
+                if n > 0 {
+                    data.append(contentsOf: buffer.prefix(n))
+                    if data.count > limit { data = Data(data.suffix(limit)) }
+                } else if n == -1 && errno == EINTR {
+                    continue
+                } else {
+                    if n == 0 || errno != EAGAIN {
+                        source.cancel()
+                        self.source = nil
+                    }
+                    return
+                }
+            }
         }
     }
 }
