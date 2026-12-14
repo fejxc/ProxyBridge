@@ -51,6 +51,7 @@ final class SmokeSSHHandle: SSHProcessHandle, @unchecked Sendable {
     }
 
     func forceTerminate() { terminate() }
+    func closeResources() {}
 
     var isRunning: Bool { lock.lock(); defer { lock.unlock() }; return running }
     var exitCode: Int32? { lock.lock(); defer { lock.unlock() }; return code }

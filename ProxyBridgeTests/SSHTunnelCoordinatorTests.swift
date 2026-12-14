@@ -77,6 +77,8 @@ final class FakeSSHHandle: SSHProcessHandle, @unchecked Sendable {
         terminate()
     }
 
+    func closeResources() {}
+
     var isRunning: Bool {
         lock.lock()
         defer { lock.unlock() }

@@ -18,6 +18,9 @@ protocol SSHProcessHandle: AnyObject, Sendable {
     var stderrTail: String { get }
     /// 最近 stdout（远端探测用；-N 隧道通常为空）。
     var stdoutTail: String { get }
+    /// 显式释放底层资源（管道 fd 等）；幂等，退出后调用无害。
+    /// 由句柄在退出收尾/终止路径自行调用，调用方无需感知。
+    func closeResources()
 }
 
 /// 进程工厂抽象。
@@ -69,6 +72,7 @@ final class FoundationSSHProcessHandle: SSHProcessHandle, @unchecked Sendable {
     private var stderrData = Data()
     private var stdoutData = Data()
     private var fired = false
+    private var resourcesClosed = false
     private let stderrLimit = 16 * 1024
     private let stdoutLimit = 8 * 1024
     private let stderrPipe = Pipe()
@@ -118,7 +122,7 @@ final class FoundationSSHProcessHandle: SSHProcessHandle, @unchecked Sendable {
     }
 
     func start() throws {
-        // 可读回调与退出排空共用同一把锁：终止时的 readDataToEndOfFile 与在途
+        // 可读回调与退出收尾共用同一把锁：终止时的收尾读取与在途
         // availableData 并发读同一 FileHandle 既不线程安全，也会让最后一段
         // stderr（恰是分类关键特征）在 onExit 派发后才到达而丢失。
         stderrPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
@@ -145,29 +149,84 @@ final class FoundationSSHProcessHandle: SSHProcessHandle, @unchecked Sendable {
         }
         process.terminationHandler = { [weak self] process in
             guard let self else { return }
-            self.lock.lock()
-            // 先停掉异步读取，再【同步排空】管道中尚在缓冲的末段数据。
-            // 若直接触发 onExit，进程退出前最后写入的 stderr（恰是分类关键特征）
-            // 会被永久丢弃，导致分类间歇性退化为 genericFailure。
-            self.stderrPipe.fileHandleForReading.readabilityHandler = nil
-            self.stdoutPipe.fileHandleForReading.readabilityHandler = nil
-            let restErr = self.stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            let restOut = self.stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            self.appendLocked(restErr, to: \.stderrData)
-            self.appendLocked(restOut, to: \.stdoutData)
-            self.lock.unlock()
+            // 收尾必须在锁外：ssh 可能派生继承管道写端的子进程（ProxyCommand、
+            // ControlMaster、远端命令 fork 残留），EOF 永不到达时收尾读取会
+            // 阻塞——持锁执行会让主线程上所有 isRunning/exitCode/stderrTail
+            // 查询（协调器宽限循环每 100ms 一次）全部卡死。
+            // 末段 stderr 的保全由「关写端 + 限时排空」保证（见
+            // drainPipelinesAfterExit）；即便排空被残留子进程拖满超时，
+            // onExit 照常派发（已缓冲数据完整），错误分类不受影响。
+            self.drainPipelinesAfterExit()
             let code = process.terminationStatus
             if self.markExited() {
                 self.onExit?(code)
             }
+            // 退出即释放管道 fd：不等对象释放兜底——ssh 派生的残留子进程
+            // 可能长期持有写端，延迟释放会让 fd 随会话次数累积。
+            // 缓冲数据已在排空中保全，关闭读端不影响 stderrTail/stdoutTail。
+            self.closeResources()
         }
         try process.run()
     }
 
-    private func append(_ data: Data, to keyPath: ReferenceWritableKeyPath<FoundationSSHProcessHandle, Data>) {
+    /// 进程退出后的管道收尾（锁外执行）：
+    /// 1. 停掉异步读取并关闭本端写端副本（若没有残留子进程持有写端，
+    ///    EOF 立即到达，排空一步完成）；
+    /// 2. 限时排空：用 poll 判定可读性后再 availableData（availableData
+    ///    在残留写端存在且无新数据时会阻塞至有新数据，绝不能直接调）；
+    ///    全程不持锁等待，markExited/onExit 不被排空阻塞。
+    /// 末段 stderr 的保全靠「关写端 + EOF 排空」：正常 ssh 退出路径数据完整；
+    /// 异常残留只损失末段，不损失可用性（onExit 照常派发）。
+    private func drainPipelinesAfterExit() {
         lock.lock()
-        defer { lock.unlock() }
-        appendLocked(data, to: keyPath)
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForWriting.closeFile()
+        stdoutPipe.fileHandleForWriting.closeFile()
+        lock.unlock()
+        drainWithTimeout(stderrPipe.fileHandleForReading, into: \.stderrData)
+        drainWithTimeout(stdoutPipe.fileHandleForReading, into: \.stdoutData)
+    }
+
+    /// 限时排空：poll 判定可读性（≤50ms）→ 可读才 availableData（此时
+    /// 必有数据，不阻塞）→ 追加；EOF（poll 返回 POLLHUP/POLLERR 或
+    /// availableData 空）即结束；总时长超过 1 秒放弃。残留写端在场时
+    /// 最多损失末段数据，onExit 与查询接口不受影响。
+    private func drainWithTimeout(_ handle: FileHandle, into keyPath: ReferenceWritableKeyPath<FoundationSSHProcessHandle, Data>) {
+        let deadline = DispatchTime.now() + 1.0
+        while DispatchTime.now() < deadline {
+            var pollResult = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let pollOK = withUnsafeMutablePointer(to: &pollResult) { ptr in
+                ptr.withMemoryRebound(to: pollfd.self, capacity: 1) { poll($0, 1, 0) }
+            }
+            guard pollOK == 0 else { break } // poll 失败：放弃排空
+            if (pollResult.revents & Int16(POLLIN)) != 0 {
+                lock.lock()
+                let data = handle.availableData // 已判定可读：不阻塞
+                appendLocked(data, to: keyPath)
+                lock.unlock()
+                if data.isEmpty { break } // EOF
+            } else if (pollResult.revents & (Int16(POLLHUP) | Int16(POLLERR))) != 0 {
+                break // 写端全部关闭且无数据：EOF
+            } else {
+                usleep(20_000) // 20ms 后再探
+            }
+        }
+    }
+
+    /// 显式释放管道资源（幂等）。协调器在会话终态路径调用，
+    /// 不依赖对象释放兜底；closeFile 对已关闭句柄无害。
+    func closeResources() {
+        lock.lock()
+        guard !resourcesClosed else { lock.unlock(); return }
+        resourcesClosed = true
+        lock.unlock()
+        stderrPipe.fileHandleForReading.readabilityHandler = nil
+        stdoutPipe.fileHandleForReading.readabilityHandler = nil
+        stderrPipe.fileHandleForReading.closeFile()
+        stdoutPipe.fileHandleForReading.closeFile()
+        stderrPipe.fileHandleForWriting.closeFile()
+        stdoutPipe.fileHandleForWriting.closeFile()
     }
 
     /// 调用方已持有 lock。
