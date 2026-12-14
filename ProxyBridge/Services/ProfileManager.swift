@@ -82,6 +82,12 @@ final class ProfileManager {
         var loaded: ProfilesDocument
         do {
             loaded = try profileStore.load()
+            if profileStore.originalIsProtected {
+                diagnostics.append("部分服务器条目无法备份，已加载可读配置并暂停覆盖原文件")
+            }
+        } catch ProfileRepositoryError.unsupportedVersion(let version) {
+            diagnostics.append("profiles.json 使用更高版本（\(version)），已保留原文件并暂停写入，请升级应用")
+            loaded = .empty()
         } catch ProfileRepositoryError.corrupted(let underlying) {
             do {
                 let side = try profileStore.quarantineCorruptFile()
@@ -96,7 +102,7 @@ final class ProfileManager {
             diagnostics.append("读取配置失败：\(error.localizedDescription)")
             loaded = .empty()
         }
-        return LoadResult(document: loaded, diagnostics: diagnostics, corruptedCount: profileStore.lastLoadCorruptedEntryCount)
+        return LoadResult(document: loaded, diagnostics: diagnostics, corruptedCount: profileStore.originalIsProtected ? 0 : profileStore.lastLoadCorruptedEntryCount)
     }
 
     /// 第二段（必须主线程）：把后台装载结果应用到可变状态并如实写日志。

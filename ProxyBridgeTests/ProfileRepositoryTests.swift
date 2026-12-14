@@ -134,16 +134,17 @@ final class ProfileRepositoryTests: XCTestCase {
         XCTAssertEqual(sides.count, 1, "坏条目应隔离至 corrupt-profiles-*.json")
     }
 
-    /// 版本门：高于当前版本的 schemaVersion 拒绝解码（隔离备份，不猜测新格式）。
+    /// 版本门：高于当前版本的 schemaVersion 拒绝解码，原文件不动。
     func testFutureSchemaVersionIsRejected() throws {
         let fileURL = temp.url.appendingPathComponent("profiles.json")
         try #"{"schemaVersion":99,"currentProfileId":null,"profiles":[]}"#.data(using: .utf8)!.write(to: fileURL)
         let repo = makeRepo()
+        let original = try Data(contentsOf: fileURL)
         XCTAssertThrowsError(try repo.load()) { error in
-            guard case ProfileRepositoryError.corrupted = error else {
-                return XCTFail("应抛出 .corrupted，实际 \(error)")
-            }
+            XCTAssertEqual(error as? ProfileRepositoryError, .unsupportedVersion(99))
         }
+        XCTAssertThrowsError(try repo.save(.empty()))
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
     }
 
     // MARK: 防御性去重

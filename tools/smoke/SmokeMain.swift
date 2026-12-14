@@ -388,21 +388,29 @@ struct SmokeMain {
         check("S09c", "单条损坏：好条目照常加载，坏条目隔离", 
               partialDoc?.profiles.count == 1 && partialDoc?.profiles.first?.id == goodID
               && partialDoc?.currentProfileId == goodID && repo.lastLoadCorruptedEntryCount == 1 && corruptSide)
+        let mixed = partialJSON.replacingOccurrences(of: "[\n", with: "[null, \"bad\", 42,\n")
+        try? Data(mixed.utf8).write(to: fileURL)
+        _ = try? repo.load()
+        let secondLoad = try? repo.load()
+        let backups = (try? FileManager.default.contentsOfDirectory(atPath: dir.path))?.filter { $0.hasPrefix("corrupt-profiles-") }
+        check("S09f", "非对象条目隔离且重复读取不重复备份", secondLoad?.profiles.map(\.id) == [goodID]
+              && repo.lastLoadCorruptedEntryCount == 4 && backups?.count == 2)
         // 整体结构损坏（非 JSON）仍抛 corrupted，不误入逐条路径
         try? "{not json at all".data(using: .utf8)!.write(to: fileURL)
         var threwAgain = false
         do { _ = try repo.load() } catch { threwAgain = true }
         check("S09d", "整体损坏仍抛 .corrupted（不误入逐条路径）", threwAgain)
         try? repo.quarantineCorruptFile()
-        // 版本门：高于当前版本的 schemaVersion 拒绝解码（隔离备份，不猜测新格式）
+        // 版本门：高于当前版本的 schemaVersion 拒绝解码且保留原件
         let futureJSON = """
         {"schemaVersion":99,"currentProfileId":null,"profiles":[]}
         """
         try? futureJSON.data(using: .utf8)!.write(to: fileURL)
         var threwFuture = false
         do { _ = try repo.load() } catch { threwFuture = true }
-        check("S09e", "未来版本 schemaVersion 拒绝解码", threwFuture)
-        try? repo.quarantineCorruptFile()
+        let refused = (try? repo.save(.empty())) == nil
+        check("S09e", "未来版本拒绝解码并防止覆盖原文件", threwFuture && refused
+              && (try? Data(contentsOf: fileURL)) == Data(futureJSON.utf8))
 
         // 重复 id 去重
         let id = UUID()
