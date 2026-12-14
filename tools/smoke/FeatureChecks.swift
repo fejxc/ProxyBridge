@@ -392,14 +392,38 @@ extension SmokeMain {
         check("F13", "远端诊断/清理脚本通过 POSIX shell 语法检查",
               shellParses(RemoteJanitorScript.inspectScript(ports: [17890, 7890]))
                 && shellParses(RemoteJanitorScript.cleanScript(targets: cleanTargets, ports: [17890])))
-        let inspectScript = RemoteJanitorScript.inspectScript(ports: [17890])
         let cleanScript = RemoteJanitorScript.cleanScript(
             targets: [RemoteCleanTarget(pid: 111, expectedCommPrefix: "sshd")], ports: [17890])
-        check("F13c", "诊断与清理复查覆盖非 LISTEN socket 状态",
-              inspectScript.contains("$10 \":\" $4")
-                && inspectScript.contains("TIME_WAIT×")
-                && !inspectScript.contains("$4==\"0A\"")
-                && !cleanScript.contains("$4==\"0A\""))
+        // 使用临时目录模拟 Linux 的 socket 表和 fd 链接，绝不读取本机进程表。
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            let fm = FileManager.default
+            defer { try? fm.removeItem(at: fixture) }
+            for path in ["proc/net", "proc/123/fd"] {
+                try fm.createDirectory(at: fixture.appendingPathComponent(path), withIntermediateDirectories: true)
+            }
+            let rows = """
+            0: 0100007F:45E2 0 0C 0 0 0 1 0 81
+            1: 0100007F:1ED2 0 06 0 0 0 1 0 0
+            2: 0100007F:0016 0 01 0 0 0 1 0 82
+            """
+            for (path, text) in [("net/tcp", rows), ("123/comm", "sshd"), ("123/cmdline", "sshd")] {
+                try Data(text.utf8).write(to: fixture.appendingPathComponent("proc/" + path))
+            }
+            for inode in [81, 82] {
+                try fm.createSymbolicLink(atPath: fixture.appendingPathComponent("proc/123/fd/\(inode)").path,
+                                          withDestinationPath: "socket:[\(inode)]")
+            }
+            let script = RemoteJanitorScript.inspectScript(ports: [17890, 7890])
+                .replacingOccurrences(of: "/proc/", with: "./proc/")
+            let result = await HostKeyCommand.run(executable: "/bin/sh", arguments: ["-c",
+                "cd \"$1\" || exit 1\n" + script, "fixture", fixture.path], timeout: 4)
+            let found = RemoteJanitorScript.parseInspect(result?.stdout ?? "")
+            check("F13c", "多端口保留非监听状态，其他端口存在活连接时禁止清理",
+                  result?.status == 0 && found.count == 2
+                  && found.contains { $0.pid == 123 && $0.port == 17890 && $0.kind == .busy && $0.state == "0C" }
+                  && found.contains { $0.pid == 0 && $0.port == 7890 && $0.state == "06" })
+        } catch { check("F13c", "创建本地模拟进程表", false) }
         check("F13d", "清理脚本 kill 前按 /proc 复核 comm，防 PID 复用误杀",
               cleanScript.contains("/proc/$pid/comm")
                 && cleanScript.contains("111:sshd"))

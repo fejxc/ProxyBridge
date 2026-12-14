@@ -194,36 +194,75 @@ final class SSHRemoteJanitor: RemoteJanitorProviding {
 enum RemoteJanitorScript {
     static let marker = "PBJANITOR"
 
-    /// 诊断：对每个端口输出一行 `PBJANITOR|<port>|<pid>|<comm>|<est 0/1>|<cmdline>|<state>`。
-    /// 扫描本地端口的所有 TCP 状态；TIME_WAIT 无进程，仅聚合报告一次。
+    /// 无 IPv6 的 Linux 可能只有 tcp；表完全缺失或读取失败时不误报「已释放」。
+    private static let tcpTables = """
+    set --
+    for table in /proc/net/tcp /proc/net/tcp6; do
+      if [ -e "$table" ]; then set -- "$@" "$table"; fi
+    done
+    [ "$#" -gt 0 ] || exit 1
+    """
+
+    /// 一次读取 TCP 表，保留目标 socket 以及所有 ESTABLISHED inode（包括非目标端口）。
+    /// 仅在有进程持有的候选 socket 时遍历一次 fd；按 PID 汇总，读完该 PID 才能判断是否繁忙。
     static func inspectScript(ports: [Int]) -> String {
         let portList = ports.map(String.init).joined(separator: " ")
-        return """
-        for port in \(portList); do
-          hex=$(printf '%04X' "$port")
-          timewait=0
-          for entry in $(awk -v p=":$hex" '$2 ~ p"$" {print $10 ":" $4}' /proc/net/tcp /proc/net/tcp6 2>/dev/null); do
-            ino=${entry%:*}
-            state=${entry##*:}
-            if [ "$state" = "06" ]; then timewait=$((timewait + 1)); continue; fi
-            [ "$ino" != "0" ] || continue
-            for d in /proc/[0-9]*; do
-              ls -l "$d/fd" 2>/dev/null | grep -F "socket:[$ino]" >/dev/null || continue
-              pid=${d#/proc/}
-              comm=$(cat "$d/comm" 2>/dev/null)
-              est=0
-              for fdino in $(ls -l "$d/fd" 2>/dev/null | sed -n 's/.*socket:\\[\\([0-9]*\\)\\].*/\\1/p'); do
-                if awk -v i="$fdino" '$10==i && $4=="01" {f=1} END{exit !f}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then est=1; break; fi
-              done
-              cmd=$(tr '\\0' ' ' < "$d/cmdline" 2>/dev/null | tr '|' '/' | cut -c1-160)
-              printf '\(marker)|%s|%s|%s|%s|%s|%s\\n' "$port" "$pid" "$comm" "$est" "$cmd" "$state"
-            done
-          done
-          if [ "$timewait" -gt 0 ]; then
-            printf '\(marker)|%s|0|kernel|0|TIME_WAIT×%s|06\\n' "$port" "$timewait"
+        return #"""
+        \#(tcpTables)
+        matches=$(awk -v ports="\#(portList)" -v fds='for d in /proc/[0-9]*; do echo "${d##*/}"; ls -lnq "$d/fd" 2>/dev/null || :; done' '
+          BEGIN {
+            n = split(ports, list, " ")
+            for (i = 1; i <= n; i++) wanted[sprintf("%04X", list[i])] = list[i]
+          }
+          $10 ~ /^[0-9]+$/ {
+            inode = "i" $10
+            if ($4 == "01" && $10 != "0") active[inode] = 1
+            hex = substr($2, length($2) - 3)
+            if (!(hex in wanted)) next
+            port = wanted[hex]
+            if ($4 == "06") { waits[port]++; next }
+            if ($10 == "0") next
+            target[inode] = port
+            state[inode] = $4
+            needFD = 1
+          }
+          function flushPID(    p) {
+            for (p in held) {
+              print p, pid, busy, held[p]
+              delete held[p]
+            }
+            busy = 0
+          }
+          END {
+            for (p in waits) print p, 0, 0, "06", waits[p]
+            if (!needFD) exit
+            while ((rc = (fds | getline)) > 0) {
+              if (NF == 1 && $1 ~ /^[0-9]+$/) { flushPID(); pid = $1; continue }
+              if (NF < 3 || $(NF-1) != "->" || $NF !~ /^socket:\[[0-9]+\]$/) continue
+              inode = "i" substr($NF, 9, length($NF) - 9)
+              if (inode in active) busy = 1
+              if (!(inode in target)) continue
+              port = target[inode]
+              if (!(port in held) || state[inode] == "0A") held[port] = state[inode]
+            }
+            flushPID()
+            if (close(fds) != 0 || rc < 0) exit 1
+          }
+        ' "$@") || exit 1
+        while read -r port pid est state count; do
+          [ -n "$port" ] || continue
+          if [ "$pid" = 0 ]; then
+            printf '\#(marker)|%s|0|kernel|0|TIME_WAIT×%s|06\n' "$port" "$count"
+            continue
           fi
-        done
-        """
+          d=/proc/$pid
+          comm=$(cat "$d/comm" 2>/dev/null)
+          cmd=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null | tr '|' '/' | cut -c1-160)
+          printf '\#(marker)|%s|%s|%s|%s|%s|%s\n' "$port" "$pid" "$comm" "$est" "$cmd" "$state"
+        done <<PBMATCHES
+        $matches
+        PBMATCHES
+        """#
     }
 
     /// 清理：对每个目标先读 /proc/<pid>/comm 复核——内容以预期进程名前缀开头才 kill
@@ -244,14 +283,21 @@ enum RemoteJanitorScript {
           esac
         done
         sleep 1
-        for port in \(portList); do
-          hex=$(printf '%04X' "$port")
-          if awk -v p=":$hex" '$2 ~ p"$" {f=1} END{exit !f}' /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-            printf '\(marker)|STILL|%s\\n' "$port"
-          else
-            printf '\(marker)|FREED|%s\\n' "$port"
-          fi
-        done
+        \(tcpTables)
+        awk -v ports="\(portList)" '
+          BEGIN {
+            n = split(ports, list, " ")
+            for (i = 1; i <= n; i++) wanted[sprintf("%04X", list[i])] = list[i]
+          }
+          $10 ~ /^[0-9]+$/ {
+            hex = substr($2, length($2) - 3)
+            if (hex in wanted) held[wanted[hex]] = 1
+          }
+          END {
+            for (i = 1; i <= n; i++)
+              printf "\(marker)|%s|%s\\n", (list[i] in held ? "STILL" : "FREED"), list[i]
+          }
+        ' "$@"
         """
     }
 

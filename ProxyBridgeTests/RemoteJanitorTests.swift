@@ -70,8 +70,10 @@ final class RemoteJanitorTests: XCTestCase {
         let inspect = RemoteJanitorScript.inspectScript(ports: [17890, 7890])
         XCTAssertTrue(inspect.contains("17890") && inspect.contains("7890"))
         XCTAssertTrue(inspect.contains(RemoteJanitorScript.marker))
-        XCTAssertTrue(inspect.contains("$10 \":\" $4"), "诊断须读取每个 socket 的状态")
-        XCTAssertFalse(inspect.contains("$4==\"0A\""), "只查 LISTEN 会漏掉旧转发连接")
+        XCTAssertEqual(inspect.components(separatedBy: "/proc/net/tcp6").count - 1, 1)
+        XCTAssertEqual(inspect.components(separatedBy: "/proc/[0-9]*").count - 1, 1)
+        XCTAssertEqual(inspect.components(separatedBy: "$d/fd").count - 1, 1)
+        XCTAssertFalse(inspect.contains("kill "))
         XCTAssertTrue(inspect.contains("TIME_WAIT×"), "内核残留应单独报告")
         XCTAssertFalse(inspect.contains("; rm"), "诊断脚本只读，不包含破坏性命令")
         let clean = RemoteJanitorScript.cleanScript(
@@ -84,6 +86,72 @@ final class RemoteJanitorTests: XCTestCase {
         XCTAssertTrue(clean.contains("/proc/$pid/comm"), "kill 前须按 /proc/<pid>/comm 复核，防 PID 复用误杀")
         XCTAssertTrue(clean.contains("111:sshd") && clean.contains("222:privoxy"), "预期进程名前缀须随目标下发")
         XCTAssertTrue(clean.contains("PBJANITOR|FREED") || clean.contains("FREED"))
+    }
+
+    /// 只在临时目录的合成 proc 上运行；清理复查用空 targets，绝不发信号。
+    private func runFixture(_ script: String, in directory: URL) async throws -> (stdout: String, status: Int32) {
+        let local = script.replacingOccurrences(of: "/proc/", with: "./proc/")
+        let result = await HostKeyCommand.run(
+            executable: "/bin/sh",
+            arguments: ["-c", "cd \"$1\" || exit 1\n" + local, "fixture", directory.path], timeout: 5
+        )
+        return try XCTUnwrap(result)
+    }
+
+    func testInspectIndexesSocketsAcrossPortsAndFamilies() async throws {
+        let dir = TempDirectory.make()
+        defer { dir.removeAll() }
+        let root = dir.url.appendingPathComponent("proc")
+        let fm = FileManager.default
+        try fm.createDirectory(at: root.appendingPathComponent("net"), withIntermediateDirectories: true)
+        let tcp = """
+        0: 0100007F:45E2 0 0C 0 0 0 1 0 123
+        1: 0100007F:45E2 0 0A 0 0 0 1 0 124
+        2: 0100007F:1ED2 0 06 0 0 0 1 0 0
+        3: 0100007F:1ED2 0 0C 0 0 0 1 0 125
+        """
+        let tcp6 = """
+        0: 00000000000000000000000000000001:1ED2 0 06 0 0 0 1 0 0
+        1: 00000000000000000000000000000001:1ED2 0 0A 0 0 0 1 0 126
+        2: 00000000000000000000000000000001:0016 0 01 0 0 0 1 0 127
+        """
+        try tcp.write(to: root.appendingPathComponent("net/tcp"), atomically: true, encoding: .utf8)
+        try tcp6.write(to: root.appendingPathComponent("net/tcp6"), atomically: true, encoding: .utf8)
+        for (pid, inodes) in [(101, [123, 124, 126, 127]), (102, [125, 125]), (103, [124])] {
+            let process = root.appendingPathComponent(String(pid))
+            try fm.createDirectory(at: process.appendingPathComponent("fd"), withIntermediateDirectories: true)
+            try Data("sshd\n".utf8).write(to: process.appendingPathComponent("comm"))
+            try Data("sshd\0test|cmd".utf8).write(to: process.appendingPathComponent("cmdline"))
+            for (fd, inode) in inodes.enumerated() {
+                try fm.createSymbolicLink(atPath: process.appendingPathComponent("fd/\(fd)").path,
+                                          withDestinationPath: "socket:[\(inode)]")
+            }
+        }
+        let ports = [17890, 7890, 9000]
+        let output = try await runFixture(RemoteJanitorScript.inspectScript(ports: ports), in: dir.url)
+        XCTAssertEqual(output.status, 0)
+        let holdings = RemoteJanitorScript.parseInspect(output.stdout)
+        XCTAssertEqual(holdings.count, 5)
+        let active = holdings.filter { $0.pid == 101 }
+        XCTAssertEqual(active.map(\.port).sorted(), [7890, 17890])
+        XCTAssertTrue(active.allSatisfy { $0.kind == .busy && $0.state == "0A" }, "非目标端口的活连接也必须阻止清理")
+        XCTAssertEqual(holdings.first { $0.pid == 102 }?.state, "0C")
+        XCTAssertEqual(holdings.first { $0.pid == 103 }?.kind, .staleSSHD, "同一 socket 的多个持有者分别判断")
+        XCTAssertEqual(holdings.first { $0.pid == 0 }?.cmdline, "TIME_WAIT×2")
+        XCTAssertEqual(active.first?.cmdline, "sshd test/cmd")
+
+        try fm.removeItem(at: root.appendingPathComponent("net/tcp6"))
+        let recheck = try await runFixture(RemoteJanitorScript.cleanScript(targets: [], ports: ports), in: dir.url)
+        XCTAssertEqual(recheck.status, 0)
+        XCTAssertEqual(RemoteJanitorScript.parseClean(recheck.stdout),
+                       RemoteCleanOutcome(freedPorts: [9000], stillHeldPorts: [17890, 7890]))
+    }
+
+    func testMissingTCPTablesDoesNotReportSuccess() async throws {
+        let dir = TempDirectory.make()
+        defer { dir.removeAll() }
+        let output = try await runFixture(RemoteJanitorScript.inspectScript(ports: [7890]), in: dir.url)
+        XCTAssertNotEqual(output.status, 0)
     }
 
     func testCleanableCommPrefixOnlyForCleanableKinds() {
