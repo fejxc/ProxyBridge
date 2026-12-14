@@ -133,7 +133,7 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertFalse(model.detection.limitations.isEmpty, "测试替身必须注明非实测")
     }
 
-    func testBootstrapLoadsPersistedProfiles() {
+    func testBootstrapLoadsPersistedProfiles() async {
         let temp = withTempDir()
         defer { temp.removeAll() }
         let p = validProfile()
@@ -141,6 +141,8 @@ final class AppViewModelTests: XCTestCase {
         try? ProfileRepository(directoryURL: temp.url).save(doc)
 
         let (model, _, _) = makeModel(directory: temp.url)
+        let loaded = await waitUntilMain { model.currentProfileId == p.id }
+        XCTAssertTrue(loaded)
         XCTAssertEqual(model.profiles.count, 1)
         XCTAssertEqual(model.currentProfileId, p.id)
         XCTAssertEqual(model.currentSnapshot.phase, .idle)
@@ -241,6 +243,7 @@ final class AppViewModelTests: XCTestCase {
         model.deleteProfile(a.id)
         XCTAssertNil(model.defaultServerProfileId)
         XCTAssertEqual(model.currentProfileId, b.id)
+        model.profileManager.flushPersist()
         XCTAssertNil(try ProfileRepository(directoryURL: temp.url).load().defaultProfileId)
 
         // 重新指定与恢复「上次使用」
@@ -248,6 +251,7 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertEqual(model.defaultServerProfileId, b.id)
         model.setDefaultServerProfile(nil)
         XCTAssertNil(model.defaultServerProfileId)
+        model.profileManager.flushPersist()
         XCTAssertNil(try ProfileRepository(directoryURL: temp.url).load().defaultProfileId)
         XCTAssertEqual(model.currentProfileId, b.id, "设置默认不改变当前选择，只影响下次启动")
     }
@@ -264,6 +268,7 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertEqual(model.currentProfileId, p.id)
 
         // 独立仓库重读：确认真实落盘
+        model.profileManager.flushPersist()
         let reloaded = try ProfileRepository(directoryURL: temp.url).load()
         XCTAssertEqual(reloaded.profiles.first?.name, "新机器")
     }
@@ -383,6 +388,7 @@ final class AppViewModelTests: XCTestCase {
         XCTAssertEqual(model.currentProfile?.proxySelectionMode, .manual)
         XCTAssertEqual(model.currentProfile?.manualEndpoint?.port, 1080)
 
+        model.profileManager.flushPersist()
         let reloaded = try ProfileRepository(directoryURL: temp.url).load()
         XCTAssertEqual(reloaded.profiles.first?.proxySelectionMode, .manual, "手动模式真实落盘")
     }

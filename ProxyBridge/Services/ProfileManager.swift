@@ -58,32 +58,10 @@ final class ProfileManager {
     private(set) var editorDraftBaseline: ServerProfile?
     /// 按服务器 ID 暂存的未保存草稿：切换左侧服务器时不丢弃编辑，也不会把表单卡在上一台。
     private var pendingDrafts: [UUID: ServerProfile] = [:]
-    /// 后台装载结果（loadDocumentFromDisk 写入，applyLoadedDocument 消费）。
-    /// 锁保护：写入在后台线程、读取在主线程；与其余主线程状态隔离。
-    private var document: ProfilesDocument = .empty()
-    private let loadBox = LoadBox()
-    /// persist（主线程）与后台读盘（loadDocumentFromDisk）的互斥锁：
-    /// 两者都触碰 document，启动装载异步化后必须防交叉写。
-    private let persistLock = NSLock()
-    private final class LoadBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var storedDocument: ProfilesDocument = .empty()
-        private var storedDiagnostics: [String] = []
-        private var storedCorruptedCount = 0
-        func reset() {
-            lock.lock(); defer { lock.unlock() }
-            storedDocument = .empty(); storedDiagnostics = []; storedCorruptedCount = 0
-        }
-        func store(_ document: ProfilesDocument, diagnostics: [String], corruptedCount: Int) {
-            lock.lock(); defer { lock.unlock() }
-            storedDocument = document; storedDiagnostics = diagnostics; storedCorruptedCount = corruptedCount
-        }
-        func take() -> (ProfilesDocument, [String], Int) {
-            lock.lock(); defer { lock.unlock() }
-            let out = (storedDocument, storedDiagnostics, storedCorruptedCount)
-            storedDocument = .empty(); storedDiagnostics = []; storedCorruptedCount = 0
-            return out
-        }
+    struct LoadResult: Sendable {
+        let document: ProfilesDocument
+        let diagnostics: [String]
+        let corruptedCount: Int
     }
 
     var current: ServerProfile? {
@@ -97,13 +75,9 @@ final class ProfileManager {
     // MARK: - 启动装载（两段式：后台 IO → 主线程续接）
 
     /// 第一段（可在后台线程调用）：纯磁盘 IO——读 profiles.json，整体损坏时
-    /// 隔离备份。结果存入 loadBox（锁保护），不触碰主线程状态、不写日志
+    /// 隔离备份。返回不可变结果，不触碰主线程状态、不写日志
     /// （LogStore 仅主线程）。
-    nonisolated func loadDocumentFromDisk() {
-        // 与主线程 persist 互斥：防抖落盘任务可能恰在后台读盘时写 document
-        persistLock.lock()
-        defer { persistLock.unlock() }
-        loadBox.reset()
+    nonisolated func loadDocumentFromDisk() -> LoadResult {
         var diagnostics: [String] = []
         var loaded: ProfilesDocument
         do {
@@ -122,14 +96,15 @@ final class ProfileManager {
             diagnostics.append("读取配置失败：\(error.localizedDescription)")
             loaded = .empty()
         }
-        loadBox.store(loaded, diagnostics: diagnostics, corruptedCount: profileStore.lastLoadCorruptedEntryCount)
+        return LoadResult(document: loaded, diagnostics: diagnostics, corruptedCount: profileStore.lastLoadCorruptedEntryCount)
     }
 
     /// 第二段（必须主线程）：把后台装载结果应用到可变状态并如实写日志。
     /// 必须在 loadDocumentFromDisk 之后调用。
-    func applyLoadedDocument() {
-        let (loaded, diagnostics, corruptedCount) = loadBox.take()
-        for diagnostic in diagnostics {
+    func applyLoadedDocument(_ result: LoadResult) {
+        let document = result.document
+        let corruptedCount = result.corruptedCount
+        for diagnostic in result.diagnostics {
             logStore.append(raw: diagnostic, level: .error)
         }
         if corruptedCount > 0 {
@@ -138,7 +113,6 @@ final class ProfileManager {
                 level: .warning
             )
         }
-        document = loaded
         profiles = document.profiles
         // 默认服务器优先：在册时启动选中它，否则恢复上次使用的服务器；
         // 默认指向已删除的服务器（手改文件等）时按无默认处理并丢弃
@@ -151,52 +125,47 @@ final class ProfileManager {
         }
     }
 
+    private let saveQueue = DispatchQueue(label: "dev.sunyun.ProxyBridge.profile-writes", qos: .utility)
+    private var pendingDocument: ProfilesDocument?
+    private var writeID = UUID()
+    private var persistTask: Task<Void, Never>?
+
     private func persist() {
-        persistLock.lock()
-        defer { persistLock.unlock() }
-        document = ProfilesDocument(
+        let document = ProfilesDocument(
             schemaVersion: ProfilesDocument.currentSchemaVersion,
-            profiles: profiles,
-            currentProfileId: currentProfileId,
-            defaultProfileId: defaultProfileId
+            profiles: profiles, currentProfileId: currentProfileId, defaultProfileId: defaultProfileId
         )
-        // 防抖落盘：切服务器等高频小改动（selectProfile 每次点击都触发）不再
-        // 逐次同步全量重写 profiles.json；窗口内多次变更合并为一次原子写。
-        // 语义保证：窗口到期时读取的是最新 document（闭包捕获 self，读当前值），
-        // 不丢更新；退出/挂起前经 flushPersist 同步落盘，不丢尾部变更。
-        pendingPersistGeneration += 1
-        let generation = pendingPersistGeneration
+        let id = UUID()
+        writeID = id
+        pendingDocument = document
         persistTask?.cancel()
         persistTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            self?.persistTask = nil
-            self?.writeDocumentToDisk(generation: generation)
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.persistTask = nil
+            self.saveQueue.async { [weak self, profileStore = self.profileStore] in
+                do {
+                    try profileStore.save(document)
+                    DispatchQueue.main.async { [weak self] in
+                        if self?.writeID == id { self?.pendingDocument = nil }
+                    }
+                } catch {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.logStore.append(raw: "保存配置失败：\(error.localizedDescription)", level: .error)
+                    }
+                }
+            }
         }
     }
 
-    /// 同步落盘当前 document（防抖窗口内被合并/取消的写入在此兜底）。
-    /// 退出路径（shutdown）调用，保证尾部变更不丢。
+    /// 退出时只刷新有改动的文档，并排在已提交的后台写入之后。未装载时绝不写空配置。
     func flushPersist() {
         persistTask?.cancel()
         persistTask = nil
-        persistLock.lock()
-        defer { persistLock.unlock() }
-        document = ProfilesDocument(
-            schemaVersion: ProfilesDocument.currentSchemaVersion,
-            profiles: profiles,
-            currentProfileId: currentProfileId,
-            defaultProfileId: defaultProfileId
-        )
-        writeDocumentToDisk(generation: pendingPersistGeneration)
-    }
-
-    private var persistTask: Task<Void, Never>?
-    private var pendingPersistGeneration = 0
-
-    private func writeDocumentToDisk(generation: Int) {
+        guard let document = pendingDocument else { return }
         do {
-            try profileStore.save(document)
+            try saveQueue.sync { try profileStore.save(document) }
+            pendingDocument = nil
         } catch {
             logStore.append(raw: "保存配置失败：\(error.localizedDescription)", level: .error)
         }

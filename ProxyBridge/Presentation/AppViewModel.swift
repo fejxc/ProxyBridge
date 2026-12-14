@@ -298,39 +298,49 @@ final class AppViewModel {
         )
     }
 
-    private func bootstrap() {
-        // 磁盘装载移出主线程同步路径：/Applications 扫描与两份 JSON 读盘
-        // 在后台执行，完成后回主线程续接启动序列（首帧不被 IO 阻塞）。
-        Task.detached(priority: .userInitiated) { [settingsStore, profileManager] in
-            // 上次更新若在「旧版让位 → 新版上位」之间被中断，/Applications 里的应用
-            // 会失踪：启动时做一次幂等恢复（应用健在时只清理暂存/备份残留）
-            let recovery = DMGUpdateInstaller.recoverInterruptedSwap()
-            let loadedSettings = settingsStore.load()
-            let settingsStatus = settingsStore.lastLoadStatus
-            profileManager.loadDocumentFromDisk()
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.finishBootstrap(
-                    recovery: recovery,
-                    settings: loadedSettings,
-                    settingsStatus: settingsStatus
-                )
+    /// 后台队列只产出一次结果。仅当首个写操作早于加载完成时，才需要等待读盘。
+    private final class StartupLoad: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "dev.sunyun.ProxyBridge.bootstrap", qos: .userInitiated)
+        struct Result {
+            let recovery: (message: String, restored: Bool)?
+            let settings: AppSettings
+            let settingsStatus: AppSettingsStore.LoadStatus
+            let profiles: ProfileManager.LoadResult
+        }
+        private var loaded: Result?
+
+        func start(settingsStore: AppSettingsStore, profiles: ProfileManager, completion: @escaping @MainActor @Sendable () -> Void) {
+            queue.async { [self] in
+                loaded = Result(recovery: DMGUpdateInstaller.recoverInterruptedSwap(),
+                                settings: settingsStore.load(), settingsStatus: settingsStore.lastLoadStatus,
+                                profiles: profiles.loadDocumentFromDisk())
+                DispatchQueue.main.async { completion() }
             }
+        }
+
+        func result() -> Result? { queue.sync { loaded } }
+    }
+
+    @ObservationIgnored private var startupLoad: StartupLoad?
+
+    private func bootstrap() {
+        let load = StartupLoad()
+        startupLoad = load
+        load.start(settingsStore: settingsStore, profiles: profileManager) { [weak self] in
+            self?.completeStartupIfNeeded()
         }
     }
 
-    /// 后台装载完成后的主线程启动续接（原 bootstrap 主体）。
-    private func finishBootstrap(
-        recovery: (message: String, restored: Bool)?,
-        settings loadedSettings: AppSettings,
-        settingsStatus: AppSettingsStore.LoadStatus
-    ) {
-        if let recovery {
+    private func completeStartupIfNeeded() {
+        guard !shutdownCompleted, let load = startupLoad else { return }
+        startupLoad = nil
+        guard let result = load.result() else { return }
+        if let recovery = result.recovery {
             logStore.append(raw: recovery.message, level: recovery.restored ? .warning : .error)
         }
-        settings = loadedSettings
+        settings = result.settings
         L10n.apply(settings.language)
-        switch settingsStatus {
+        switch result.settingsStatus {
         case .normal: break
         case .quarantined:
             logStore.append(raw: "settings.json 无法解析，已隔离为 settings.corrupt-*.json 并使用默认设置", level: .error)
@@ -338,7 +348,7 @@ final class AppViewModel {
             logStore.append(raw: "settings.json 无法隔离，已使用默认设置并暂停写入。请备份并移走原文件后重试。", level: .error)
         }
         // 装载诊断与逐条隔离计数由 ProfileManager 在主线程如实写日志
-        profileManager.applyLoadedDocument()
+        profileManager.applyLoadedDocument(result.profiles)
         for p in profileManager.profiles {
             snapshots[p.id] = TunnelSnapshot.idle(p.id)
         }
@@ -621,6 +631,7 @@ final class AppViewModel {
     // MARK: - Profile 操作 facade（实现在 ProfileManager）
 
     func selectProfile(_ id: UUID) {
+        completeStartupIfNeeded()
         profileManager.selectProfile(id)
     }
 
@@ -628,6 +639,7 @@ final class AppViewModel {
     var defaultServerProfileId: UUID? { profileManager.defaultProfileId }
 
     func setDefaultServerProfile(_ id: UUID?) {
+        completeStartupIfNeeded()
         profileManager.setDefaultProfile(id)
     }
 
@@ -637,13 +649,15 @@ final class AppViewModel {
     }
 
     func requestCreateProfile() {
+        completeStartupIfNeeded()
         profileManager.requestCreateProfile()
     }
 
     /// 编辑器保存草稿。校验失败的非法配置拒绝保存（U06「拒绝保存」半边）。
     @discardableResult
     func saveDraftProfile(_ profile: ServerProfile) -> Bool {
-        profileManager.saveDraftProfile(profile)
+        completeStartupIfNeeded()
+        return profileManager.saveDraftProfile(profile)
     }
 
     /// F02「端口冲突提示」：同主机同远程监听端口会互相顶掉远端监听。
@@ -658,11 +672,13 @@ final class AppViewModel {
 
     /// 新增或更新。若目标 profile 存在活跃连接，则按规范提示需要重连。
     func upsertProfile(_ profile: ServerProfile) {
+        completeStartupIfNeeded()
         profileManager.upsert(profile)
     }
 
     /// 删除前的安全检查：活跃连接先断开（由本 App 管理的进程）。
     func deleteProfile(_ id: UUID) {
+        completeStartupIfNeeded()
         profileManager.delete(id)
     }
 
@@ -696,7 +712,8 @@ final class AppViewModel {
     /// 导入选中的条目为服务器（校验失败或与既有配置重复的跳过）。返回成功导入数。
     @discardableResult
     func importSSHConfigEntries(_ entries: [SSHConfigEntry]) -> Int {
-        profileManager.importSSHConfigEntries(entries)
+        completeStartupIfNeeded()
+        return profileManager.importSSHConfigEntries(entries)
     }
 
     // MARK: - 连接动作
@@ -912,6 +929,7 @@ final class AppViewModel {
     // MARK: - 通用设置
 
     func updateSettings(_ mutate: (inout AppSettings) -> Void) {
+        completeStartupIfNeeded()
         var next = settings
         mutate(&next)
         settings = next.sanitized
@@ -1311,6 +1329,7 @@ final class AppViewModel {
     func shutdown() {
         guard !shutdownCompleted else { return }
         shutdownCompleted = true
+        startupLoad = nil
         notifications.cancelAll()
         profileStates.removeAll()
         connectedSince.removeAll()

@@ -852,6 +852,28 @@ struct SmokeMain {
             func cancelPasswordPrompt(profileID: UUID) {}
         }
 
+        let startupDir = dir.appendingPathComponent("startup")
+        let startupRepo = ProfileRepository(directoryURL: startupDir)
+        let existing = ServerProfile(name: "existing", host: "example.invalid", sshPort: 22, username: "test", remotePort: 17890)
+        let initial = ProfilesDocument(schemaVersion: 1, profiles: [existing], currentProfileId: existing.id)
+        try? startupRepo.save(initial)
+        func startingModel() -> AppViewModel {
+            AppViewModel(profileStore: startupRepo, settingsStore: AppSettingsStore(directoryURL: startupDir),
+                         tunnel: SpyTunnel(), proxyDetector: MockProxyDetector(), logStore: LogStore(), secrets: InMemoryPasswordStore())
+        }
+        let quitting = startingModel()
+        quitting.shutdown()
+        check("S26start", "启动后立即退出不会把原配置覆盖为空", (try? startupRepo.load()) == initial)
+        let early = startingModel()
+        var added = existing
+        added.id = UUID()
+        added.name = "added"
+        added.remotePort = 17892
+        early.upsertProfile(added)
+        early.shutdown()
+        let savedIDs = (try? startupRepo.load())?.profiles.map(\.id)
+        check("S26edit", "首次读盘完成前编辑并立即退出保留已有和新增服务器", savedIDs == [existing.id, added.id])
+
         let spy = SpyTunnel()
         let detector = MockProxyDetector()
         detector.simulatedLatency = 0.02
