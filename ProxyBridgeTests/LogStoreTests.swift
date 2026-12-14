@@ -65,19 +65,24 @@ final class LogStoreTests: XCTestCase {
     }
 
     /// 落盘副本：live 构造写入文件、包含脱敏内容、超限轮转；内存构造不触碰磁盘。
-    func testPersistentLogWritesAndRotates() throws {
+    func testPersistentLogWritesAndRotates() async throws {
         let temp = TempDirectory.make()
         defer { temp.removeAll() }
         let store = LogStore.live(directoryURL: temp.url)
         store.append(raw: "连接 10.11.154.192 失败 sunyun@10.11.154.192 Bearer abcdef1234567890", level: .warning)
+        // 磁盘写入在串行后台队列：等待落盘完成再断言
+        try await waitUntilFileContains(temp.url.appendingPathComponent("app.log"), "Bearer")
         let file = temp.url.appendingPathComponent("app.log")
         let content = try String(contentsOf: file, encoding: .utf8)
-        XCTAssertTrue(content.contains("10.11.154.192"), "IP 保留供排障")
+        // 入库即全量脱敏：身份类信息（IP/用户@主机）不得明文落盘
+        XCTAssertFalse(content.contains("10.11.154.192"), "IP 入库即遮挡")
+        XCTAssertFalse(content.contains("sunyun@"), "用户@主机入库即遮挡")
         XCTAssertFalse(content.contains("abcdef1234567890"), "凭据必须脱敏")
         XCTAssertTrue(content.contains("ProxyBridge 启动"), "启动分隔行应落盘")
 
         store.fileSizeLimit = 64 // 极小阈值触发轮转
         store.append(raw: "再写一条触发轮转", level: .info)
+        try await waitUntilFileContains(temp.url.appendingPathComponent("app.log"), "再写一条触发轮转")
         XCTAssertTrue(FileManager.default.fileExists(atPath: temp.url.appendingPathComponent("app.log.1").path),
                       "超限后归档为 app.log.1")
         let rotated = try String(contentsOf: file, encoding: .utf8)
@@ -87,6 +92,16 @@ final class LogStoreTests: XCTestCase {
         let memoryOnly = LogStore()
         memoryOnly.append(raw: "仅内存", level: .info)
         XCTAssertNil(memoryOnly.fileURL)
+    }
+
+    /// 等待文件出现指定子串（磁盘写入异步化后的同步点）；超时则失败。
+    private func waitUntilFileContains(_ url: URL, _ substring: String, timeout: TimeInterval = 2) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let text = try? String(contentsOf: url, encoding: .utf8), text.contains(substring) { return }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("等待落盘超时：\(url.lastPathComponent) 未包含「\(substring)」")
     }
 
     // MARK: LogDiagnostics（修复建议纯函数）

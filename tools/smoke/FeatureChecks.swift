@@ -174,9 +174,11 @@ extension SmokeMain {
         let persistStore = LogStore.live(directoryURL: logDir)
         persistStore.append(raw: "sunyun@10.11.154.192 Bearer abcdef1234567890", level: .warning)
         let logFile = logDir.appendingPathComponent("app.log")
-        let logText = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
+        // 磁盘写入在串行后台队列：等待落盘完成再断言
+        let logText = await waitSmokeUntilFile(logFile, contains: "ProxyBridge 启动") ? ((try? String(contentsOf: logFile, encoding: .utf8)) ?? "") : ""
         persistStore.fileSizeLimit = 64
         persistStore.append(raw: "rotate-trigger", level: .info)
+        _ = await waitSmokeUntilFile(logFile, contains: "rotate-trigger")
         let rotatedText = (try? String(contentsOf: logFile, encoding: .utf8)) ?? ""
         let memoryStore = LogStore()
         memoryStore.append(raw: "memory-only", level: .info)
@@ -313,6 +315,8 @@ extension SmokeMain {
             tunnel: spy, proxyDetector: detector,
             logStore: LogStore(), secrets: InMemoryPasswordStore()
         )
+        // 启动装载异步化：以「探针回调已挂接」为 wireServices 完成信号
+        _ = await waitSmokeUntil { detector.onStateChange != nil }
         let profile = ServerProfile(name: "节点机", host: "10.0.0.3", sshPort: 22, username: "u", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]
@@ -414,6 +418,8 @@ extension SmokeMain {
             logStore: LogStore(), secrets: InMemoryPasswordStore(),
             remoteJanitor: janitor
         )
+        // 启动装载异步化：等待 wireServices 挂接完成后再注入快照
+        _ = await waitSmokeUntil { spy.onEvent != nil }
         var profile = ServerProfile(name: "192", host: "10.11.154.192", sshPort: 20064, username: "sunyun", remotePort: 17891)
         profile.connectionMode = .reverseDynamic
         model.saveDraftProfile(profile)
@@ -546,6 +552,8 @@ extension SmokeMain {
             tunnel: spy, proxyDetector: detector,
             logStore: LogStore(), secrets: InMemoryPasswordStore()
         )
+        // 启动装载异步化：以「探针回调已挂接」为 wireServices 完成信号
+        _ = await waitSmokeUntil { detector.onStateChange != nil }
         var profile = ServerProfile(name: "自动机", host: "10.0.0.3", sshPort: 22, username: "u", remotePort: 17891)
         profile.connectionMode = .automatic
         profile.reconnectEnabled = false
@@ -655,6 +663,16 @@ extension SmokeMain {
 
         // PH 进程句柄退出收尾：死锁防护 + 末段数据保全 + 资源释放
         await processHandleChecks()
+    }
+
+    /// 等待磁盘日志文件出现指定子串（写盘异步化后的同步点）。
+    static func waitSmokeUntilFile(_ url: URL, contains substring: String, timeout: TimeInterval = 3) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let text = try? String(contentsOf: url, encoding: .utf8), text.contains(substring) { return true }
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        return false
     }
 
     /// 真实进程验证 FoundationSSHProcessHandle 的退出收尾：

@@ -219,7 +219,7 @@ final class AppViewModelTests: XCTestCase {
 
     // MARK: 默认服务器（启动时选中）
 
-    func testLaunchSelectsDefaultServerOverLastUsedAndDeleteClearsIt() throws {
+    func testLaunchSelectsDefaultServerOverLastUsedAndDeleteClearsIt() async throws {
         let temp = withTempDir()
         defer { temp.removeAll() }
         let a = validProfile(name: "A")
@@ -232,7 +232,9 @@ final class AppViewModelTests: XCTestCase {
 
         let (model, _, _) = makeModel(directory: temp.url)
         pinChineseForTesting()
-        XCTAssertEqual(model.currentProfileId, a.id, "启动时应选中默认服务器而非上次使用")
+        // 启动装载异步化：等待后台读盘完成并回主线程应用
+        let loaded = await waitUntilMain { model.currentProfileId == a.id }
+        XCTAssertTrue(loaded, "启动时应选中默认服务器而非上次使用")
         XCTAssertEqual(model.defaultServerProfileId, a.id)
 
         // 删除默认服务器 → 默认位清空并持久化，选择回退到剩余服务器

@@ -139,6 +139,8 @@ final class RemoteJanitorTests: XCTestCase {
             secrets: InMemoryPasswordStore(),
             remoteJanitor: janitor
         )
+        // 启动装载异步化：等待 wireServices 挂接完成后再注入快照
+        _ = await waitUntilMain { spy.onEvent != nil }
         let profile = ServerProfile(name: "192服务器", host: "10.11.154.192", sshPort: 20064, username: "sunyun", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]
@@ -181,6 +183,8 @@ final class RemoteJanitorTests: XCTestCase {
             secrets: InMemoryPasswordStore(),
             remoteJanitor: janitor
         )
+        // 启动装载异步化：等待 wireServices 挂接完成后再注入快照
+        _ = await waitUntilMain { spy.onEvent != nil }
         let profile = ServerProfile(name: "s", host: "10.0.0.1", sshPort: 22, username: "u", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]

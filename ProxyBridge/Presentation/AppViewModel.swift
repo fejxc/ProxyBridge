@@ -314,18 +314,42 @@ final class AppViewModel {
     }
 
     private func bootstrap() {
-        // 上次更新若在「旧版让位 → 新版上位」之间被中断，/Applications 里的应用
-        // 会失踪：启动时做一次幂等恢复（应用健在时只清理暂存/备份残留）
-        if let recovery = DMGUpdateInstaller.recoverInterruptedSwap() {
+        // 磁盘装载移出主线程同步路径：/Applications 扫描与两份 JSON 读盘
+        // 在后台执行，完成后回主线程续接启动序列（首帧不被 IO 阻塞）。
+        Task.detached(priority: .userInitiated) { [settingsStore, profileManager] in
+            // 上次更新若在「旧版让位 → 新版上位」之间被中断，/Applications 里的应用
+            // 会失踪：启动时做一次幂等恢复（应用健在时只清理暂存/备份残留）
+            let recovery = DMGUpdateInstaller.recoverInterruptedSwap()
+            let loadedSettings = settingsStore.load()
+            let settingsCorrupted = settingsStore.lastLoadWasCorrupted
+            profileManager.loadDocumentFromDisk()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.finishBootstrap(
+                    recovery: recovery,
+                    settings: loadedSettings,
+                    settingsCorrupted: settingsCorrupted
+                )
+            }
+        }
+    }
+
+    /// 后台装载完成后的主线程启动续接（原 bootstrap 主体）。
+    private func finishBootstrap(
+        recovery: (message: String, restored: Bool)?,
+        settings loadedSettings: AppSettings,
+        settingsCorrupted: Bool
+    ) {
+        if let recovery {
             logStore.append(raw: recovery.message, level: recovery.restored ? .warning : .error)
         }
-        settings = settingsStore.load()
+        settings = loadedSettings
         L10n.apply(settings.language)
-        if settingsStore.lastLoadWasCorrupted {
+        if settingsCorrupted {
             logStore.append(raw: "settings.json 无法解析，已回退默认设置（原文件已改名隔离为 settings.corrupt-*.json，便于人工排查）", level: .error)
         }
-
-        profileManager.loadFromDisk()
+        // 装载诊断与逐条隔离计数由 ProfileManager 在主线程如实写日志
+        profileManager.applyLoadedDocument()
         for p in profileManager.profiles {
             snapshots[p.id] = TunnelSnapshot.idle(p.id)
         }
@@ -1623,5 +1647,7 @@ final class AppViewModel {
         powerAssertion?.release()
         systemServices?.stopObserving()
         tunnel.terminateAllSessions()
+        // 防抖窗口内的配置变更兜底落盘：退出不丢尾部写入
+        profileManager.flushPersist()
     }
 }

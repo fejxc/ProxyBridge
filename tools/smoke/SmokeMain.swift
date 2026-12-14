@@ -694,6 +694,8 @@ struct SmokeMain {
             logStore: LogStore(),
             secrets: InMemoryPasswordStore()
         )
+        // 启动装载异步化：等待 wireServices 挂接完成（onStateChange 就位）
+        _ = await waitSmokeUntil { detector.onStateChange != nil }
         model.saveDraftProfile(ServerProfile(name: "动态跟随", host: "10.11.154.192", sshPort: 22, username: "sunyun", remotePort: 17891))
         let profile = model.profiles[0]
         spy.activeID = profile.id
@@ -782,7 +784,10 @@ struct SmokeMain {
         L10n.apply(.chinese) // model 初始化会按系统语言（CI=en）切换；断言固定中文
         check("S26a", "空启动 → 未配置状态", model.profiles.isEmpty && model.overallPresentation.title == "未配置")
 
-        // 注入已验证候选后保存 profile 并连接
+        // 注入已验证候选后保存 profile 并连接。
+        // 启动装载异步化：wireServices 在后台续接后才挂接 onStateChange 并
+        // 发起首次 detect()——以「候选非空」作为续接完成信号，再注入测试候选。
+        _ = await waitSmokeUntil { !model.detection.candidates.isEmpty }
         detector.onStateChange?( {
             var s = ProxyDetectionState()
             s.candidates = [ProxyCandidate(
@@ -833,7 +838,8 @@ struct SmokeMain {
         let okApply = model.applyManualEndpoint(host: "127.0.0.1", port: 1080, protocol: .socks5)
         check("S26e", "手动端点校验（拒绝非回环）", !errs.isEmpty && okApply.isEmpty && model.currentProfile?.manualEndpoint?.port == 1080)
 
-        // 落盘重读
+        // 落盘重读（落盘已防抖 300ms：等待窗口到期再重读）
+        try? await Task.sleep(nanoseconds: 400_000_000)
         let reloaded = (try? ProfileRepository(directoryURL: dir).load())
         check("S26f", "VM 修改真实落盘", reloaded?.profiles.count == 1 && reloaded?.profiles.first?.proxySelectionMode == .manual)
 

@@ -58,7 +58,33 @@ final class ProfileManager {
     private(set) var editorDraftBaseline: ServerProfile?
     /// 按服务器 ID 暂存的未保存草稿：切换左侧服务器时不丢弃编辑，也不会把表单卡在上一台。
     private var pendingDrafts: [UUID: ServerProfile] = [:]
+    /// 后台装载结果（loadDocumentFromDisk 写入，applyLoadedDocument 消费）。
+    /// 锁保护：写入在后台线程、读取在主线程；与其余主线程状态隔离。
     private var document: ProfilesDocument = .empty()
+    private let loadBox = LoadBox()
+    /// persist（主线程）与后台读盘（loadDocumentFromDisk）的互斥锁：
+    /// 两者都触碰 document，启动装载异步化后必须防交叉写。
+    private let persistLock = NSLock()
+    private final class LoadBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedDocument: ProfilesDocument = .empty()
+        private var storedDiagnostics: [String] = []
+        private var storedCorruptedCount = 0
+        func reset() {
+            lock.lock(); defer { lock.unlock() }
+            storedDocument = .empty(); storedDiagnostics = []; storedCorruptedCount = 0
+        }
+        func store(_ document: ProfilesDocument, diagnostics: [String], corruptedCount: Int) {
+            lock.lock(); defer { lock.unlock() }
+            storedDocument = document; storedDiagnostics = diagnostics; storedCorruptedCount = corruptedCount
+        }
+        func take() -> (ProfilesDocument, [String], Int) {
+            lock.lock(); defer { lock.unlock() }
+            let out = (storedDocument, storedDiagnostics, storedCorruptedCount)
+            storedDocument = .empty(); storedDiagnostics = []; storedCorruptedCount = 0
+            return out
+        }
+    }
 
     var current: ServerProfile? {
         profiles.first { $0.id == currentProfileId }
@@ -68,37 +94,51 @@ final class ProfileManager {
         profiles.first { $0.id == id }
     }
 
-    // MARK: - 启动装载
+    // MARK: - 启动装载（两段式：后台 IO → 主线程续接）
 
-    /// 从磁盘装载配置；整体损坏时隔离备份并以空配置启动；个别条目损坏
-    /// 由仓库层逐条隔离（corrupt-profiles.json），其余服务器照常加载。
-    func loadFromDisk() {
+    /// 第一段（可在后台线程调用）：纯磁盘 IO——读 profiles.json，整体损坏时
+    /// 隔离备份。结果存入 loadBox（锁保护），不触碰主线程状态、不写日志
+    /// （LogStore 仅主线程）。
+    nonisolated func loadDocumentFromDisk() {
+        // 与主线程 persist 互斥：防抖落盘任务可能恰在后台读盘时写 document
+        persistLock.lock()
+        defer { persistLock.unlock() }
+        loadBox.reset()
+        var diagnostics: [String] = []
+        var loaded: ProfilesDocument
         do {
-            document = try profileStore.load()
+            loaded = try profileStore.load()
         } catch ProfileRepositoryError.corrupted(let underlying) {
             do {
                 let side = try profileStore.quarantineCorruptFile()
-                logStore.append(
-                    raw: "配置文件无法解析（\(LogRedaction.sanitize(underlying))），已备份至 \(side.lastPathComponent) 并以空配置启动",
-                    level: .error
+                diagnostics.append(
+                    "配置文件无法解析（\(LogRedaction.sanitize(underlying))），已备份至 \(side.lastPathComponent) 并以空配置启动"
                 )
             } catch {
-                logStore.append(raw: "配置文件无法解析，且备份失败：\(error.localizedDescription)", level: .error)
+                diagnostics.append("配置文件无法解析，且备份失败：\(error.localizedDescription)")
             }
-            document = .empty()
+            loaded = .empty()
         } catch {
-            logStore.append(raw: "读取配置失败：\(error.localizedDescription)", level: .error)
-            document = .empty()
+            diagnostics.append("读取配置失败：\(error.localizedDescription)")
+            loaded = .empty()
         }
-        // 部分条目损坏的如实告知：坏条目已隔离至 corrupt-profiles.json，
-        // 其余服务器不受影响（用户可手工恢复坏条目）
-        let dropped = profileStore.lastLoadCorruptedEntryCount
-        if dropped > 0 {
+        loadBox.store(loaded, diagnostics: diagnostics, corruptedCount: profileStore.lastLoadCorruptedEntryCount)
+    }
+
+    /// 第二段（必须主线程）：把后台装载结果应用到可变状态并如实写日志。
+    /// 必须在 loadDocumentFromDisk 之后调用。
+    func applyLoadedDocument() {
+        let (loaded, diagnostics, corruptedCount) = loadBox.take()
+        for diagnostic in diagnostics {
+            logStore.append(raw: diagnostic, level: .error)
+        }
+        if corruptedCount > 0 {
             logStore.append(
-                raw: "\(dropped) 个服务器条目无法解析，已隔离至 corrupt-profiles-*.json；其余配置照常加载",
+                raw: "\(corruptedCount) 个服务器条目无法解析，已隔离至 corrupt-profiles-*.json；其余配置照常加载",
                 level: .warning
             )
         }
+        document = loaded
         profiles = document.profiles
         // 默认服务器优先：在册时启动选中它，否则恢复上次使用的服务器；
         // 默认指向已删除的服务器（手改文件等）时按无默认处理并丢弃
@@ -112,12 +152,49 @@ final class ProfileManager {
     }
 
     private func persist() {
+        persistLock.lock()
+        defer { persistLock.unlock() }
         document = ProfilesDocument(
             schemaVersion: ProfilesDocument.currentSchemaVersion,
             profiles: profiles,
             currentProfileId: currentProfileId,
             defaultProfileId: defaultProfileId
         )
+        // 防抖落盘：切服务器等高频小改动（selectProfile 每次点击都触发）不再
+        // 逐次同步全量重写 profiles.json；窗口内多次变更合并为一次原子写。
+        // 语义保证：窗口到期时读取的是最新 document（闭包捕获 self，读当前值），
+        // 不丢更新；退出/挂起前经 flushPersist 同步落盘，不丢尾部变更。
+        pendingPersistGeneration += 1
+        let generation = pendingPersistGeneration
+        persistTask?.cancel()
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            self?.persistTask = nil
+            self?.writeDocumentToDisk(generation: generation)
+        }
+    }
+
+    /// 同步落盘当前 document（防抖窗口内被合并/取消的写入在此兜底）。
+    /// 退出路径（shutdown）调用，保证尾部变更不丢。
+    func flushPersist() {
+        persistTask?.cancel()
+        persistTask = nil
+        persistLock.lock()
+        defer { persistLock.unlock() }
+        document = ProfilesDocument(
+            schemaVersion: ProfilesDocument.currentSchemaVersion,
+            profiles: profiles,
+            currentProfileId: currentProfileId,
+            defaultProfileId: defaultProfileId
+        )
+        writeDocumentToDisk(generation: pendingPersistGeneration)
+    }
+
+    private var persistTask: Task<Void, Never>?
+    private var pendingPersistGeneration = 0
+
+    private func writeDocumentToDisk(generation: Int) {
         do {
             try profileStore.save(document)
         } catch {

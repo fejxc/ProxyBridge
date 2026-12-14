@@ -422,11 +422,13 @@ final class AppViewModelFeatureTests: XCTestCase {
         runtime.terminateAllSessions()
     }
 
-    func testKeepAwakeFollowsSettingAndActiveTunnel() {
+    func testKeepAwakeFollowsSettingAndActiveTunnel() async {
         let temp = TempDirectory.make()
         defer { temp.removeAll() }
         let power = SpyPowerAssertion()
         let (model, spy, _, _, spyPower) = makeModel(directory: temp.url, power: power)
+        // 启动装载异步化：等待 wireServices 挂接隧道事件
+        _ = await waitUntilMain { spy.onEvent != nil }
         let profile = ServerProfile(name: "p", host: "10.0.0.9", sshPort: 22, username: "u", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]
@@ -471,6 +473,8 @@ final class AppViewModelFeatureTests: XCTestCase {
             tunnel: spy, proxyDetector: detector,
             logStore: LogStore(), secrets: InMemoryPasswordStore()
         )
+        // 启动装载异步化：等待 wireServices 挂接检测回调
+        _ = await waitUntilMain { detector.onStateChange != nil }
         let profile = ServerProfile(name: "节点机", host: "10.0.0.3", sshPort: 22, username: "u", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]
@@ -515,6 +519,8 @@ final class AppViewModelFeatureTests: XCTestCase {
             tunnel: spy, proxyDetector: detector,
             logStore: LogStore(), secrets: InMemoryPasswordStore()
         )
+        // 启动装载异步化：等待 wireServices 挂接检测回调
+        _ = await waitUntilMain { detector.onStateChange != nil }
         let profile = ServerProfile(name: "TUN机", host: "10.0.0.4", sshPort: 22, username: "u", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]
@@ -564,6 +570,8 @@ final class AppViewModelFeatureTests: XCTestCase {
             logStore: LogStore(), secrets: InMemoryPasswordStore(),
             systemServices: system
         )
+        // 启动装载异步化：等待 wireServices 挂接系统回调
+        _ = await waitUntilMain { system.onNetworkPathChanged != nil }
         let profile = ServerProfile(name: "路径机", host: "10.0.0.5", sshPort: 22, username: "u", remotePort: 17891)
         model.saveDraftProfile(profile)
         let current = model.profiles[0]
@@ -1061,6 +1069,8 @@ final class AppViewModelFeatureTests: XCTestCase {
             tunnel: spy, proxyDetector: detector,
             logStore: LogStore(), secrets: InMemoryPasswordStore()
         )
+        // 启动装载异步化：等待 wireServices 挂接检测回调
+        _ = await waitUntilMain { detector.onStateChange != nil }
         var profile = ServerProfile(name: "混合端口", host: "10.0.0.4", sshPort: 22, username: "u", remotePort: 17891)
         profile.connectionMode = .staticForward
         model.saveDraftProfile(profile)

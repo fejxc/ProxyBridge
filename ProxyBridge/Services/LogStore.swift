@@ -43,6 +43,9 @@ final class LogStore {
 
     private(set) var entries: [LogEntry] = []
     private let osLog = Logger(subsystem: "dev.sunyun.ProxyBridge", category: "app")
+    /// 磁盘写入串行队列：重连/探测期间日志量大，逐条同步写盘会累积阻塞
+    /// 主线程；内存环形缓冲与 OSLog 仍留在主线程，仅文件 IO 异步化。
+    private let diskQueue = DispatchQueue(label: "dev.sunyun.ProxyBridge.logdisk", qos: .utility)
 
     /// 生产构造：内存环形 + 磁盘审计副本（默认 ~/Library/Logs/ProxyBridge/app.log）。
     static func live(directoryURL: URL? = nil) -> LogStore {
@@ -56,20 +59,24 @@ final class LogStore {
 
     private init(persistToDisk: Bool, directoryURL: URL?) {
         guard persistToDisk else { return }
-        let dir = directoryURL ?? FileManager.default
-            .urls(for: .libraryDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Logs/ProxyBridge", isDirectory: true)
+        // Library 目录在受限环境可能不存在：回落仅内存模式（fileURL = nil，
+        // 写入路径全部有 nil 守卫），不再强制下标 [0] 崩溃
+        guard let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first else { return }
+        let dir = directoryURL ?? library.appendingPathComponent("Logs/ProxyBridge", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let url = dir.appendingPathComponent("app.log")
         fileURL = url
-        rotateIfNeeded()
-        fileHandle = openHandle(at: url)
-        try? fileHandle?.seekToEnd()
-        append(raw: "—— ProxyBridge 启动（此后日志同步写入 \(url.path)）——", level: .info)
+        // 句柄打开/轮转/写入统一在 diskQueue：fileHandle 不跨线程访问
+        diskQueue.sync {
+            rotateIfNeeded()
+            fileHandle = openHandle(at: url)
+            try? fileHandle?.seekToEnd()
+        }
+        append(raw: "—— ProxyBridge 启动（此后日志写入 \(url.path)）——", level: .info)
     }
 
-    // 说明：LogStore 与 App 同生命周期，句柄由进程退出回收；
-    // 轮转时在 rotateIfNeeded 内显式关闭重开。
+    // 说明：fileHandle 仅在 diskQueue 上访问（打开/轮转/写入/关闭）；
+    // 轮转与写入都在同一串行队列内执行，无跨线程竞争。
 
     /// 记录一条日志。raw 内容会先脱敏再入库；同时追加到磁盘副本。
     @discardableResult
@@ -96,7 +103,8 @@ final class LogStore {
         case .warning: osLog.warning("\(text, privacy: .private)")
         case .error: osLog.error("\(text, privacy: .private)")
         }
-        writeToFile(entry)
+        // 磁盘写入异步化：串行队列内保序，主线程不被逐条 IO 阻塞
+        diskQueue.async { [entry] in self.writeToFile(entry) }
         return entry
     }
 
@@ -113,6 +121,7 @@ final class LogStore {
         return formatter
     }()
 
+    /// 调用方：diskQueue（串行，保序）。
     private func writeToFile(_ entry: LogEntry) {
         if (fileHandle?.offsetInFile ?? 0) > UInt64(fileSizeLimit) {
             rotateIfNeeded()
