@@ -35,13 +35,20 @@ final class KeychainPasswordStore: PasswordStoring, @unchecked Sendable {
 
     @discardableResult
     func save(_ password: String, for profileID: UUID) -> Bool {
-        var update = baseQuery(for: profileID)
-        update[kSecValueData as String] = Data(password.utf8)
+        save(password, for: profileID, update: SecItemUpdate, add: { SecItemAdd($0, nil) })
+    }
+
+    /// 分开匹配条件与更新值，测试可注入 Security 调用以验证更新和新增的边界。
+    func save(_ password: String, for profileID: UUID,
+              update: (CFDictionary, CFDictionary) -> OSStatus,
+              add: (CFDictionary) -> OSStatus) -> Bool {
+        let query = baseQuery(for: profileID)
+        let data = Data(password.utf8)
         // upsert：先更新，仅当记录不存在时才新增。
         // 绝不用「先删后加」：Delete 成功而 Add 失败（钥匙串锁定、磁盘满等）
         // 会把已存密码永久删除，用户「记住的密码」静默丢失。
-        let updateAttributes = [kSecValueData as String: Data(password.utf8)] as CFDictionary
-        let updateStatus = SecItemUpdate(update as CFDictionary, updateAttributes)
+        let attributes = [kSecValueData as String: data] as CFDictionary
+        let updateStatus = update(query as CFDictionary, attributes)
         if updateStatus == errSecSuccess { return true }
         guard updateStatus == errSecItemNotFound else {
             // 既非成功也非「不存在」：钥匙串异常，如实留痕（不含密码内容）
@@ -49,10 +56,10 @@ final class KeychainPasswordStore: PasswordStoring, @unchecked Sendable {
                 .error("钥匙串更新失败（status \(updateStatus)）：记住密码未生效")
             return false
         }
-        var add = baseQuery(for: profileID)
-        add[kSecValueData as String] = Data(password.utf8)
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        let status = SecItemAdd(add as CFDictionary, nil)
+        var item = query
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        let status = add(item as CFDictionary)
         if status != errSecSuccess {
             // 绝不静默：写入失败必须留痕（不含密码内容）；返回值供调用方如实呈现，
             // 避免界面上「已记住」与钥匙串实际状态不一致

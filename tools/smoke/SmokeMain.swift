@@ -4,6 +4,7 @@
 
 import Foundation
 import Network
+import Security
 
 @main
 struct SmokeMain {
@@ -32,6 +33,7 @@ struct SmokeMain {
         trafficTotalsChecks()
         await liveProxyChecks()
         sshChecks()
+        keychainUpdateChecks()
         await askpassChecks()
         rawErrorLineChecks()
         await probeRegressionChecks()
@@ -143,6 +145,29 @@ struct SmokeMain {
         check("PH07", "并发关闭不丢缓存，退出回调一次，终态重复发送信号无害",
               cached && once && callbacks.wait(timeout: .now()) == .timedOut
                   && closing.exitCode == 12 && closing.stdoutTail == "cached")
+    }
+
+    static func keychainUpdateChecks() {
+        let id = UUID()
+        let keychain = KeychainPasswordStore(service: "smoke")
+        let value = UUID().uuidString
+        var adds = 0
+        func insert(_ item: CFDictionary) -> OSStatus {
+            adds += 1
+            return (item as NSDictionary)[kSecValueData] as? Data == Data(value.utf8) ? errSecSuccess : errSecParam
+        }
+        let updated = keychain.save(value, for: id, update: { query, attributes in
+            let match = query as NSDictionary
+            guard match[kSecValueData] == nil, match[kSecAttrAccount] as? String == id.uuidString,
+                  match[kSecAttrService] as? String == "smoke",
+                  (attributes as NSDictionary)[kSecValueData] as? Data == Data(value.utf8) else { return errSecParam }
+            return errSecSuccess
+        }, add: insert)
+        check("KC01", "更新钥匙串只按服务和账户匹配，新密码只作更新值", updated && adds == 0)
+        let blocked = keychain.save(value, for: id, update: { _, _ in errSecInteractionNotAllowed }, add: insert)
+        check("KC02", "钥匙串不可用时不尝试新增", !blocked && adds == 0)
+        let inserted = keychain.save(value, for: id, update: { _, _ in errSecItemNotFound }, add: insert)
+        check("KC03", "仅在条目不存在时新增一次", inserted && adds == 1)
     }
 
     // 密码认证改走 SSH_ASKPASS（OpenSSH ≥ 8.4 force 模式）：真实执行 helper
