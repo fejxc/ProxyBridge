@@ -20,8 +20,14 @@ enum SingleInstanceGuard {
     /// 「临时文件 + rename」原子替换，每次产生新 inode，旧 inode 上的 flock 锁
     /// 随之失效（实测踩坑）。open(O_CREAT) 原子创建且不重建已有文件。
     @discardableResult
-    static func acquire() -> Bool {
-        let path = NSHomeDirectory() + "/Library/Caches/dev.sunyun.ProxyBridge.single.lock"
+    static func acquire() -> Bool { acquire(lockFilePath: defaultLockFilePath) }
+
+    /// 锁文件路径（独立进程验证用；测试可注入临时路径）。
+    static var defaultLockFilePath: String {
+        NSHomeDirectory() + "/Library/Caches/dev.sunyun.ProxyBridge.single.lock"
+    }
+
+    static func acquire(lockFilePath path: String) -> Bool {
         let fd = open(path, O_RDWR | O_CREAT, 0o644)
         guard fd >= 0 else { return true }
         guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {

@@ -199,9 +199,14 @@ extension SmokeMain {
         // F18 出口变化 → 活跃隧道立即重验（节点切换全自动闭环）
         await egressChangeChecks()
 
-        // F19 单实例锁（真实 flock：第二次获取必须失败）
+        // F19 单实例锁（真实 flock：第二次获取必须失败）。
+        // 用临时路径：锁文件在固定路径时，本机若正运行着 ProxyBridge 实例
+        // 会让首次 acquire 就失败，测试变成环境依赖；互斥语义用独立锁文件验证。
+        let guardPath = FileManager.default.temporaryDirectory.appendingPathComponent("ProxyBridge-guard-\(UUID()).lock").path
+        defer { try? FileManager.default.removeItem(atPath: guardPath) }
         check("F19", "单实例锁互斥（双开被拒，崩溃自动释放由内核保证）",
-              SingleInstanceGuard.acquire() && !SingleInstanceGuard.acquire())
+              SingleInstanceGuard.acquire(lockFilePath: guardPath)
+                && !SingleInstanceGuard.acquire(lockFilePath: guardPath))
 
         // F20 孤儿 ssh 清扫特征（交互式 ssh 与无关进程不受影响）
         check("F20", "孤儿 ssh 特征匹配：仅本 App 的 -N + ExitOnForwardFailure 组合",

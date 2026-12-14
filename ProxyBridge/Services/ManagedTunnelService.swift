@@ -416,12 +416,14 @@ final class ManagedTunnelService: TunnelService {
         policies[id, default: .init()].lastObservedRemoteFailures = nil
         snapshot.humanReadableDetail = "\(reason)；\(String(format: "%.1f", delay)) 秒后重连"
         snapshots[id] = snapshot
+        // 排程任务持有 generation 副本（而非闭包捕获可变字典）：取消时 defer
+        // 摘除条目不会连带破坏代际校验；唤醒后重新排程也不受旧任务干扰。
         policies[id, default: .init()].retryTask = Task { @MainActor [weak self] in
+            defer { self?.policies[id]?.retryTask = nil }
             do { try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000)) }
             catch { return }
             guard let self, !self.sleeping, self.policies[id]?.generation == generation,
                   var configuration = self.desired[id], configuration.profile.reconnectEnabled else { return }
-            self.policies[id]?.retryTask = nil
             if let resolve = self.resolveEndpoint { configuration.localEndpoint = resolve(configuration.profile) }
             self.desired[id] = configuration
             self.policies[id]?.localDue = nil; self.policies[id]?.remoteDue = nil
@@ -537,12 +539,14 @@ final class ManagedTunnelService: TunnelService {
         onEvent?(.snapshot(snapshot))
 
         policies[id, default: .init()].recoveryTask = Task { @MainActor [weak self] in
+            defer {
+                // 醒来即摘除条目（与下方守卫无关）：否则孤儿条目会让 isActive
+                // 永真，该 profile 的 connect() 被永久拒绝
+                self?.policies[id]?.recoveryTask = nil
+            }
             do { try await Task.sleep(nanoseconds: UInt64(max(0, delay) * 1_000_000_000)) }
             catch { return }
             guard let self else { return }
-            // 醒来即摘除条目：无论后续守卫是否通过，本次排程都已终结——
-            // 否则孤儿条目会让 isActive 永真，该 profile 的 connect() 被永久拒绝
-            self.policies[id]?.recoveryTask = nil
             guard !self.sleeping, self.policies[id]?.generation == generation,
                   var configuration = self.desired[id], configuration.profile.autoRepairEnabled else { return }
             if let resolve = self.resolveEndpoint { configuration.localEndpoint = resolve(configuration.profile) }

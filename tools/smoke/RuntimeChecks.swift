@@ -116,6 +116,27 @@ extension SmokeMain {
         try? await Task.sleep(nanoseconds: 100_000_000)
         check("D24", "未启用恢复的连接不在唤醒后重建", offSpy.connections.count == 1)
         off.terminateAllSessions()
+
+        // 回归：退避排程在休眠中被取消后，取消路径必须摘除条目；
+        // 否则孤儿 Task 让 isActive 永真，唤醒后 scheduleRetry 被守卫拦死、
+        // 手动 connect 也被静默拒绝（唤醒永不恢复）。
+        // 关键时序：第二次失败后的退避任务必须「尚在睡眠中」就被休眠取消
+        // （wakeDelay 0.03s < 退避 0.1s，中间只停 5ms）——旧代码下被取消
+        // 的任务走 catch-return 泄漏孤儿条目，唤醒后无法恢复（connections 停在 2）；
+        // 若等退避任务自行执行完再休眠，则测不到取消路径。
+        let (backoffWake, backoffSpy) = make()
+        backoffWake.connect(configuration: config)
+        backoffSpy.emit(snapshot(.error, detail: "网络不可达"))
+        let firstRetryDone = await waitSmokeUntil { backoffSpy.connections.count == 2 }
+        check("D29a", "首次断线退避正常完成重连", firstRetryDone)
+        backoffSpy.emit(snapshot(.error, detail: "网络不可达")) // 第二次失败 → 新退避排程（delay 0.1s，任务在睡）
+        try? await Task.sleep(nanoseconds: 5_000_000)
+        backoffWake.prepareForSleep()   // 取消仍在睡眠的退避任务（取消路径须清条目）
+        try? await Task.sleep(nanoseconds: 100_000_000) // 模拟真实休眠：给孤儿任务醒来的机会
+        backoffWake.resumeAfterWake()
+        let backoffRecovered = await waitSmokeUntil { backoffSpy.connections.count == 3 }
+        check("D29b", "退避中休眠后唤醒仍恢复连接（无孤儿排程）", backoffRecovered)
+        backoffWake.terminateAllSessions()
         let (cancel, cancelSpy) = make()
         cancel.connect(configuration: config)
         cancel.onEvent = { event in
