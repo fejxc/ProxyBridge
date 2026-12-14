@@ -35,11 +35,23 @@ final class KeychainPasswordStore: PasswordStoring, @unchecked Sendable {
 
     @discardableResult
     func save(_ password: String, for profileID: UUID) -> Bool {
+        var update = baseQuery(for: profileID)
+        update[kSecValueData as String] = Data(password.utf8)
+        // upsert：先更新，仅当记录不存在时才新增。
+        // 绝不用「先删后加」：Delete 成功而 Add 失败（钥匙串锁定、磁盘满等）
+        // 会把已存密码永久删除，用户「记住的密码」静默丢失。
+        let updateAttributes = [kSecValueData as String: Data(password.utf8)] as CFDictionary
+        let updateStatus = SecItemUpdate(update as CFDictionary, updateAttributes)
+        if updateStatus == errSecSuccess { return true }
+        guard updateStatus == errSecItemNotFound else {
+            // 既非成功也非「不存在」：钥匙串异常，如实留痕（不含密码内容）
+            Logger(subsystem: "dev.sunyun.ProxyBridge", category: "keychain")
+                .error("钥匙串更新失败（status \(updateStatus)）：记住密码未生效")
+            return false
+        }
         var add = baseQuery(for: profileID)
         add[kSecValueData as String] = Data(password.utf8)
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        // upsert：先删后加，语义幂等
-        SecItemDelete(baseQuery(for: profileID) as CFDictionary)
         let status = SecItemAdd(add as CFDictionary, nil)
         if status != errSecSuccess {
             // 绝不静默：写入失败必须留痕（不含密码内容）；返回值供调用方如实呈现，
@@ -65,6 +77,12 @@ final class KeychainPasswordStore: PasswordStoring, @unchecked Sendable {
     }
 
     func exists(for profileID: UUID) -> Bool {
-        load(for: profileID) != nil
+        // 只查存在性，不取回/解密密码数据（旧实现经 load 把 kSecValueData
+        // 整个读回并构造 String，仅为判断存在性白付一次解密与分配）
+        var query = baseQuery(for: profileID)
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecReturnAttributes as String] = true
+        let status = SecItemCopyMatching(query as CFDictionary, nil)
+        return status == errSecSuccess
     }
 }
